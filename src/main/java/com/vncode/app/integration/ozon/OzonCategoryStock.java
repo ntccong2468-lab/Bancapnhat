@@ -76,6 +76,10 @@ final class OzonCategoryStock {
     }
     /** One read transaction and one FIFO simulation across the complete batch; this never reserves marks. */
     static Map<String,Integer> coverage(int shop,List<OzonPostingDto> postings,Set<String> exempt){
+        return coverage(shop,postings,exempt,false);
+    }
+
+    static Map<String,Integer> coverage(int shop,List<OzonPostingDto> postings,Set<String> exempt,boolean mandatoryOnly){
         if(postings.isEmpty())return Map.of();
         try(var c=Database.getConnection()){
             c.setAutoCommit(false);var products=verifiedProducts(c,shop,postings.stream().flatMap(p->p.items().stream()).toList());
@@ -83,7 +87,7 @@ final class OzonCategoryStock {
             for(var posting:postings){
                 if(posting.requirements().blocksPreparation()||!posting.isSinglePackageSupported())continue;
                 var mandatory=Set.copyOf(posting.requirements().mandatoryMarkProductIds());
-                for(var item:posting.items())if(products.containsKey(item.sku())&&(mandatory.contains(item.productId())||!exempt.contains(item.sku())))
+                for(var item:posting.items())if(products.containsKey(item.sku())&&(mandatory.contains(item.productId())||!mandatoryOnly&&!exempt.contains(item.sku())))
                     demands.add(new KizCategoryAllocator.Demand(key(posting.postingNumber(),item.itemIndex()),products.get(item.sku()),item.quantity()));
             }
             var result=new HashMap<String,Integer>();

@@ -75,6 +75,7 @@ public final class OzonPrintBundleService {
                 service.openConfirmedPrintBatch(shop,sources).confirmPurchasedForPrint(number);
             }
             @Override public boolean refreshEveryNewPrint() { return true; }
+            @Override public boolean requireMandatoryLabels() { return true; }
             @Override public boolean recheckReadiness() { return true; }
             @Override public boolean validateShopOwner() { return true; }
             @Override public void refreshProducts(Shop shop,java.util.Collection<OzonPostingDto> selected,Map<String,OzonProductDto> products)throws IOException{
@@ -90,6 +91,7 @@ public final class OzonPrintBundleService {
                     private final Map<String,String> failures=new LinkedHashMap<>();
                     private final Map<String,OzonApiException> apiFailures=new LinkedHashMap<>();
                     @Override public boolean recheckReadiness() { return true; }
+                    @Override public boolean requireMandatoryLabels() { return true; }
                     @Override public boolean repairRejected(Shop selected,String number)throws IOException {
                         MarketplaceGuard.requireOzon(selected);
                         if(selected.getId()!=shop.getId())throw new IOException("Ozon print shop changed.");
@@ -212,19 +214,24 @@ public final class OzonPrintBundleService {
         if (posting == null) throw new IOException("The selected Ozon posting is not available locally. Refresh first.");
 
         Preparation operation = context == null ? preparation : context.preparation;
-        boolean repaired=operation.repairRejected(shop,safePosting);
+        OzonExemplarJob cachedJob=context==null?jobs.find(shop.getId(),safePosting):context.jobs.get(safePosting);
+        boolean optionalPostAccept=operation.requireMandatoryLabels()&&accepted(cachedJob)
+                &&!OzonRequirementGuard.requiresShippingKiz(posting)
+                &&jobs.latestActionStatus(shop.getId(),OzonAcceptanceKizService.OPTIONAL_AFTER_ACCEPTANCE,safePosting)!=null;
+        boolean repaired=(!operation.requireMandatoryLabels()||accepted(cachedJob)&&!optionalPostAccept||OzonRequirementGuard.requiresShippingKiz(posting))
+                &&operation.repairRejected(shop,safePosting);
         if(repaired){
             posting=Objects.requireNonNullElse(postings.find(shop.getId(),safePosting),posting);
             if(context!=null)context.postings.put(safePosting,posting);
         }
-        OzonExemplarJob job = context == null || repaired ? jobs.find(shop.getId(), safePosting)
-                : context.jobs.get(safePosting);
+        OzonExemplarJob job = repaired ? jobs.find(shop.getId(), safePosting) : cachedJob;
         if(context!=null&&repaired&&job!=null)context.jobs.put(safePosting,job);
         // ACCEPTED stores a frozen already-printed binding; only that reprint is a recovery path.
-        boolean newPrint = !accepted(job);
+        boolean newPrint = !accepted(job)||optionalPostAccept;
         if (newPrint) LicenseRuntime.require(Permission.PRINT_NEW);
+        if (context != null && newPrint) context.requiresNewPrintPermission=true;
         Set<String> exemptions = context == null ? policies.findExemptSkus(shop.getId()) : context.exemptions;
-        boolean requiresKiz = OzonRequirementGuard.requiresAny(posting, exemptions);
+        boolean requiresKiz = requiresKiz(posting,exemptions,operation);
         if ((newPrint && operation.refreshEveryNewPrint()) || (requiresKiz && !printable(job))) {
             requireNotInterrupted();
             LicenseRuntime.require(Permission.PRINT_NEW);
@@ -239,12 +246,16 @@ public final class OzonPrintBundleService {
             }
             posting = Objects.requireNonNullElse(postings.find(shop.getId(), safePosting), posting);
             job = jobs.find(shop.getId(), safePosting);
-            if ("NOT_REQUIRED".equals(result.stage()) && OzonRequirementGuard.requiresAny(posting, exemptions)) {
-                throw new IOException("An Ozon item requiring KIZ cannot be omitted from the print bundle.");
-            }
+            requiresKiz=requiresKiz(posting,exemptions,operation);
             if (context != null) {
                 context.postings.put(safePosting, posting);
                 if (job != null) context.jobs.put(safePosting, job);
+            }
+            if ("NOT_REQUIRED".equals(result.stage())) {
+                if(requiresKiz)throw new IOException(operation.requireMandatoryLabels()?unassignedKizReason()
+                        :"An Ozon item requiring KIZ cannot be omitted from the print bundle.");
+                if(operation.requireMandatoryLabels()&&(!accepted(job)||optionalPostAccept))
+                    return new PreparedPrint(posting,List.of(),null,newPrint,operation);
             }
             if (("ACCEPTED".equals(result.stage()) || "VALIDATED".equals(result.stage())) && !printable(job)) {
                 throw new IOException("Ozon reported printable KIZ but the durable local job is incomplete.");
@@ -260,12 +271,21 @@ public final class OzonPrintBundleService {
                 ? jobs.bindings(job.id()) : List.of();
         List<OzonExemplarJobRepository.ExemplarSummary> summaries = printable(job)
                 ? jobs.summaries(job.id()) : List.of();
+        if(operation.requireMandatoryLabels()&&requiresKiz&&!OzonRequirementGuard.bindingsCover(posting,
+                Set.copyOf(posting.requirements().mandatoryMarkProductIds()),bindings))
+            throw new IOException(unassignedKizReason());
         validatePrintableJob(job, bindings, summaries);
         var proof=bindings.isEmpty()?null:OzonExemplarJobRepository.printProof(job,bindings);
         if(context!=null&&proof!=null)context.printProofs.put(safePosting,proof);
         return new PreparedPrint(posting,bindings,proof,newPrint,operation);
 
     }
+
+    private static boolean requiresKiz(OzonPostingDto posting,Set<String> exemptions,Preparation operation){
+        return operation.requireMandatoryLabels()?OzonRequirementGuard.requiresShippingKiz(posting)
+                :OzonRequirementGuard.requiresAny(posting,exemptions);
+    }
+
     private ExportResult composePrepared(Shop shop,File labelTarget,File pickingTarget,boolean consumeAfterPublish,
             PrintContext context,PdfDocument destination,PreparedPrint prepared)throws IOException {
         var posting=prepared.posting();var bindings=prepared.bindings();var proof=prepared.proof();
@@ -406,7 +426,7 @@ public final class OzonPrintBundleService {
             requireNotInterrupted();
             File finishedLabels=labelStaging,finishedPicking=pickingStaging;
             var frozenProofs=Map.copyOf(context.printProofs);
-            ownedPublish(frozenShop,context.preparation.validateShopOwner(),containsNewPrint||safePostings.stream().anyMatch(n->!accepted(context.jobs.get(n))),()->{
+            ownedPublish(frozenShop,context.preparation.validateShopOwner(),containsNewPrint||context.requiresNewPrintPermission||safePostings.stream().anyMatch(n->!accepted(context.jobs.get(n))),()->{
                 publishPrintedBundle(frozenShop,safePostings,frozenProofs,finishedPicking,pickingTarget,finishedLabels,labelTarget,context.preparation.validateShopOwner());
             });
             labelStaging=null;pickingStaging=null;
@@ -465,6 +485,7 @@ public final class OzonPrintBundleService {
         if(containsNewPrint)LicenseRuntime.require(Permission.PRINT_NEW);
         var context=new PrintContext(selectedPostings,selectedJobs,policies.findExemptSkus(frozen.getId()),
                 catalogFor(frozen,selectedPostings.values()),preparation.forBatch(frozen));
+        boolean strict=context.preparation.requireMandatoryLabels();
         context.labels=labels.forBatch(frozen,allowCarrierFallback?selected.stream().filter(context.postings::containsKey).toList():selected);
         if(allowCarrierFallback&&context.labels.supportsWholeBatches())
             return exportWholeRequested(frozen,selected,labelTarget,pickingTarget,completed,carrierOnly,context,containsNewPrint);
@@ -481,19 +502,20 @@ public final class OzonPrintBundleService {
                         var window=selected.subList(index,Math.min(index+OzonExemplarService.PRINT_BATCH_SIZE,selected.size())).stream()
                                 .filter(n->context.postings.containsKey(n)&&!carrierOnly.containsKey(n)&&!accepted(context.jobs.get(n))).toList();
                         long started=OzonPrintTiming.tick();
-                        try{context.preparation.prefetch(frozen,window);refreshPrintProducts(frozen,context,postings.findMany(frozen.getId(),window).values());}
+                        try{context.preparation.prefetch(frozen,window);}
                         catch(IOException failure){
                             if(!allowCarrierFallback||deferredLabelFailure(failure))throw failure;
-                            for(String pending:window)carrierOnly.put(pending,com.vncode.app.shared.FriendlyErrorService.format(failure));
+                            for(String pending:window)(strict?failures:carrierOnly).put(pending,com.vncode.app.shared.FriendlyErrorService.format(failure));
                         }finally{OzonPrintTiming.add(OzonPrintTiming.Stage.PREPARATION,started);}
                     }
                     byte[] partBytes=null;ExportResult result;VerifiedCarrierPage direct=null;
                     try {
+                        if(strict&&failures.containsKey(number))continue;
                         if(!context.postings.containsKey(number))throw new IOException("OZON_POSTING_NOT_AVAILABLE_LOCALLY");
                         PreparedPrint prepared=null;
                         if(!carrierOnly.containsKey(number))try{prepared=preparePrint(frozen,number,context);}
                         catch(IOException failure){
-                            if(!allowCarrierFallback||deferredLabelFailure(failure))throw failure;
+                            if(!allowCarrierFallback||strict||deferredLabelFailure(failure))throw failure;
                             carrierOnly.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));
                         }
                         if(prepared==null||prepared.bindings().isEmpty())direct=context.labels.verifiedCarrierPage(frozen,number);
@@ -532,7 +554,7 @@ public final class OzonPrintBundleService {
                         }
                     }finally{OzonPrintTiming.add(OzonPrintTiming.Stage.COMPOSITION,copiedAt);}
                     successful.add(number);if(result.kizPages()>0){var proof=context.printProofs.get(number);if(proof==null)throw new IOException("OZON_PRINT_KIZ_PROOF_MISSING");successfulWithKiz.put(number,proof);}
-                    else carrierOnly.putIfAbsent(number,unassignedKizReason());
+                    else if(!strict)carrierOnly.putIfAbsent(number,unassignedKizReason());
                     totalPages+=result.totalPages();kizPages+=result.kizPages();
                 }
             }
@@ -544,7 +566,7 @@ public final class OzonPrintBundleService {
             finally{OzonPrintTiming.add(OzonPrintTiming.Stage.PICKING,pickingStarted);}
             File finishedLabels=labelStaging,finishedPicking=pickingStaging;
             List<String> frozenSuccess=List.copyOf(successful);var frozenKizSuccess=Map.copyOf(successfulWithKiz);
-            ownedPublish(frozen,context.preparation.validateShopOwner(),containsNewPrint||frozenSuccess.stream().anyMatch(n->!accepted(context.jobs.get(n))),()->{
+            ownedPublish(frozen,context.preparation.validateShopOwner(),containsNewPrint||context.requiresNewPrintPermission||frozenSuccess.stream().anyMatch(n->!accepted(context.jobs.get(n))),()->{
                 publishPrintedBundle(frozen,frozenSuccess,frozenKizSuccess,finishedPicking,pickingTarget,finishedLabels,labelTarget,context.preparation.validateShopOwner());
             });
             labelStaging=null;pickingStaging=null;
@@ -560,6 +582,7 @@ public final class OzonPrintBundleService {
     private AvailableBatchExportResult exportWholeRequested(Shop shop,List<String> selected,File labelTarget,File pickingTarget,
             IntConsumer completed,Map<String,String> initialCarrierOnly,PrintContext context,boolean containsNewPrint)throws IOException {
         var carrierOnly=new LinkedHashMap<>(initialCarrierOnly);var prepared=new LinkedHashMap<String,PreparedPrint>();
+        boolean strict=context.preparation.requireMandatoryLabels();
         var failures=new LinkedHashMap<String,String>();var waiting=new java.util.LinkedHashSet<String>();
         var successful=new java.util.LinkedHashSet<String>();var processed=new java.util.HashSet<String>();
         var proofs=new LinkedHashMap<String,OzonExemplarJobRepository.PrintProof>();File labelStaging=null,pickingStaging=null;
@@ -578,16 +601,16 @@ public final class OzonPrintBundleService {
                         for(String number:selected){failures.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));if(failure instanceof OzonApiException api&&api.statusCode()==429)waiting.add(number);}
                         return new AvailableBatchExportResult(null,null,List.of(),Map.copyOf(failures),Set.copyOf(waiting),0,0,Map.of());
                     }
-                    for(String number:needsRefresh)carrierOnly.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));
+                    for(String number:needsRefresh)(strict?failures:carrierOnly).put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));
                 }finally{OzonPrintTiming.add(OzonPrintTiming.Stage.PREPARATION,started);}
                 for(String number:window)try{
-                    if(!carrierOnly.containsKey(number))prepared.put(number,preparePrint(shop,number,context));
+                    if(!carrierOnly.containsKey(number)&&!failures.containsKey(number))prepared.put(number,preparePrint(shop,number,context));
                 }catch(IOException failure){
                     if(deferredLabelFailure(failure)){
                         for(String pending:selected){failures.put(pending,com.vncode.app.shared.FriendlyErrorService.format(failure));if(failure instanceof OzonApiException api&&api.statusCode()==429)waiting.add(pending);}
                         return new AvailableBatchExportResult(null,null,List.of(),Map.copyOf(failures),Set.copyOf(waiting),0,0,Map.of());
                     }
-                    carrierOnly.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));
+                    (strict?failures:carrierOnly).put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));
                 }finally{context.preparation.discard(number);}
             }
             refreshPrintProducts(shop,context,prepared.values().stream().filter(plan->!plan.bindings().isEmpty()).map(PreparedPrint::posting).toList());
@@ -641,7 +664,7 @@ public final class OzonPrintBundleService {
                         }
                     }}
                     finally{OzonPrintTiming.add(OzonPrintTiming.Stage.COMPOSITION,copied);}
-                    totalPages+=shippingPages.size();successful.addAll(printed);processed.addAll(batch.members());
+                    successful.addAll(printed);processed.addAll(batch.members());
                     for(String rejected:batch.unprinted())failures.put(rejected,"OZON_LABEL_UNPRINTED");
                 }
                 int done=0;var copiedGroups=new java.util.HashSet<CarrierGroup>();
@@ -649,7 +672,13 @@ public final class OzonPrintBundleService {
                     requireNotInterrupted();var group=groups.get(number);
                     if(group==null||!copiedGroups.add(group))continue;
                     var plan=group.identified()?prepared.get(number):null;
-                    if(plan!=null&&plan.bindings().isEmpty())carrierOnly.putIfAbsent(number,unassignedKizReason());
+                    if(strict&&(group.identified()?plan==null:group.members().stream().anyMatch(member->{
+                        var candidate=prepared.get(member);return candidate==null||!candidate.bindings().isEmpty();
+                    }))){
+                        group.members().forEach(member->{successful.remove(member);failures.putIfAbsent(member,"OZON_LABEL_BATCH_IDENTITY_UNVERIFIED");});
+                        continue;
+                    }
+                    if(!strict&&plan!=null&&plan.bindings().isEmpty())carrierOnly.putIfAbsent(number,unassignedKizReason());
                     byte[] bytes=null;int appended=0;long composed=OzonPrintTiming.tick();
                     if(plan!=null&&!plan.bindings().isEmpty()){
                         try{
@@ -657,7 +686,10 @@ public final class OzonPrintBundleService {
                             var buffer=new java.io.ByteArrayOutputStream();
                             try(var part=new PdfDocument(new PdfWriter(buffer))){appended=kizLabels.append(part,shop,plan.posting(),plan.bindings(),context.products);}
                             if(appended!=plan.bindings().size())throw new IOException("OZON_KIZ_LABEL_COUNT_MISMATCH");bytes=buffer.toByteArray();
-                        }catch(IOException failure){carrierOnly.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));}
+                        }catch(IOException failure){
+                            if(strict){successful.remove(number);failures.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));continue;}
+                            carrierOnly.put(number,com.vncode.app.shared.FriendlyErrorService.format(failure));
+                        }
                     }
                     // Render a complete posting's KIZ pages before touching the final PDF.
                     // Copy originals unchanged; each combined label remains next to its own carrier.
@@ -674,6 +706,7 @@ public final class OzonPrintBundleService {
                             kizPages+=appended;totalPages+=appended;
                         }
                     }finally{OzonPrintTiming.add(OzonPrintTiming.Stage.COMPOSITION,composed);}
+                    totalPages+=group.pages().size();
                     done+=group.members().size();if(completed!=null)completed.accept(done);
                 }
                 for(var source:copiedGroups.stream().map(CarrierGroup::source).distinct().toList())destination.flushCopiedObjects(source);
@@ -685,7 +718,7 @@ public final class OzonPrintBundleService {
             try{pickingLists.exportBatch(pickingStaging,shop,orderedSuccess.stream().map(context.postings::get).toList(),context.carrierNumbers);}
             finally{OzonPrintTiming.add(OzonPrintTiming.Stage.PICKING,pickingAt);}
             requireNotInterrupted();var labelsFile=labelStaging;var pickingFile=pickingStaging;
-            ownedPublish(shop,context.preparation.validateShopOwner(),containsNewPrint||orderedSuccess.stream().anyMatch(n->!accepted(context.jobs.get(n))),()->
+            ownedPublish(shop,context.preparation.validateShopOwner(),containsNewPrint||context.requiresNewPrintPermission||orderedSuccess.stream().anyMatch(n->!accepted(context.jobs.get(n))),()->
                     publishPrintedBundle(shop,orderedSuccess,Map.copyOf(proofs),pickingFile,pickingTarget,labelsFile,labelTarget,context.preparation.validateShopOwner()));
             labelStaging=null;pickingStaging=null;carrierOnly.keySet().retainAll(successful);
             return new AvailableBatchExportResult(labelTarget,pickingTarget,orderedSuccess,Map.copyOf(failures),Set.copyOf(waiting),totalPages,kizPages,Map.copyOf(carrierOnly),remoteKizWarnings(shop,proofs.keySet()));
@@ -865,6 +898,7 @@ public final class OzonPrintBundleService {
         final Map<String,String> carrierNumbers=new LinkedHashMap<>();
         final Preparation preparation;
         OfficialLabelDownloader labels;
+        boolean requiresNewPrintPermission;
         PrintContext(Map<String, OzonPostingDto> postings, Map<String, OzonExemplarJob> jobs,
                 Set<String> exemptions, Map<String, OzonProductDto> products, Preparation preparation) {
             this.postings = new LinkedHashMap<>(postings);
@@ -978,6 +1012,7 @@ public final class OzonPrintBundleService {
     interface Preparation {
         OzonPreparationResult prepare(Shop shop, String postingNumber) throws IOException;
         default boolean refreshEveryNewPrint() { return false; }
+        default boolean requireMandatoryLabels() { return false; }
         default Preparation forBatch(Shop shop) { return this; }
         default boolean validateShopOwner(){return false;}
         default void prefetch(Shop shop,List<String> numbers)throws IOException {}

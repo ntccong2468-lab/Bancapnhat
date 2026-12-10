@@ -20,14 +20,25 @@ public final class OzonAcceptanceStockReplenishment {
     /** Caller passes original postings; native split children are verified against the durable source. */
     public void run(Shop shop,List<String> numbers,KizSourceSelection sources,
                     Predicate<KizPrintPurchaseSession.Proposal> consent,Consumer<String> progress,BooleanSupplier cancelled)throws Exception {
+        run(shop,numbers,sources,consent,progress,cancelled,false);
+    }
+
+    public void runMandatory(Shop shop,List<String> numbers,KizSourceSelection sources,
+                             Predicate<KizPrintPurchaseSession.Proposal> consent,Consumer<String> progress,BooleanSupplier cancelled)throws Exception {
+        run(shop,numbers,sources,consent,progress,cancelled,true);
+    }
+
+    private void run(Shop shop,List<String> numbers,KizSourceSelection sources,
+                     Predicate<KizPrintPurchaseSession.Proposal> consent,Consumer<String> progress,BooleanSupplier cancelled,
+                     boolean mandatoryOnly)throws Exception {
         if(sources==null||!sources.purchased())throw new IOException("OZON_ACCEPT_KIZ_STOCK_REQUIRED");
         Objects.requireNonNull(consent);Objects.requireNonNull(progress);Objects.requireNonNull(cancelled);
         var frozen=List.copyOf(new LinkedHashSet<>(numbers));
         if(frozen.isEmpty()||frozen.size()>1000)throw new IllegalArgumentException("OZON_ACCEPT_PURCHASE_SELECTION_INVALID");
-        new KizPrintPurchaseSession(shop,consent,progress,cancelled).run(()->{replenish(shop,frozen,sources);return null;});
+        new KizPrintPurchaseSession(shop,consent,progress,cancelled).run(()->{replenish(shop,frozen,sources,mandatoryOnly);return null;});
     }
 
-    private void replenish(Shop shop,List<String> numbers,KizSourceSelection sources)throws Exception {
+    private void replenish(Shop shop,List<String> numbers,KizSourceSelection sources,boolean mandatoryOnly)throws Exception {
         MarketplaceGuard.requireOzon(shop);ListingIdentity.require(shop);LicenseRuntime.require(Permission.SELLER_API);
         var api=clients.apply(shop);var repo=new OzonPostingRepository();var postings=new LinkedHashMap<String,OzonPostingDto>();var conflicting=new HashSet<String>();
         var receipts=new OzonUnitShipRepository();
@@ -44,7 +55,7 @@ public final class OzonAcceptanceStockReplenishment {
                 if("COMPLETE".equals(receipt.state())||receipt.children().isEmpty())continue;
                 var children=verifiedChildren(api,receipt);
                 if(children.isEmpty()){blockChildren(postings,conflicting,receipt.children());continue;}
-                for(var posting:children){repo.upsertDetail(shop.getId(),posting);if("awaiting_packaging".equalsIgnoreCase(posting.status())&&OzonAcceptanceKizService.requiredBeforeAccept(shop,posting))addUnique(postings,conflicting,posting);}
+                for(var posting:children){repo.upsertDetail(shop.getId(),posting);if(needsStock(shop,posting,mandatoryOnly))addUnique(postings,conflicting,posting);}
             }else{
                 OzonPostingDto posting;
                 try{posting=OzonJson.requirePostingDetail(api.getPosting(number,true,true),number);}
@@ -53,7 +64,7 @@ public final class OzonAcceptanceStockReplenishment {
                 // An uncertain split can have no children_json yet. Same order/warehouse
                 // still belongs to the unfinished multi-unit receipt until reconciled.
                 if(receipts.pendingParentForPosting(shop,posting)!=null)continue;
-                if("awaiting_packaging".equalsIgnoreCase(posting.status())&&OzonAcceptanceKizService.requiredBeforeAccept(shop,posting))addUnique(postings,conflicting,posting);
+                if(needsStock(shop,posting,mandatoryOnly))addUnique(postings,conflicting,posting);
             }
         }
         if(postings.isEmpty())return;
@@ -76,14 +87,15 @@ public final class OzonAcceptanceStockReplenishment {
         }
         var rejected=OzonPurchasedKizAssignment.rejectedDemand(shop,postings.values(),sources);
         if(pending.isEmpty()&&rejected.quantities().isEmpty())return;
-        var category=sources.sellerImported()?OzonCategoryStock.coverage(shop.getId(),pending,exempt):Map.<String,Integer>of();
+        var category=sources.sellerImported()?OzonCategoryStock.coverage(shop.getId(),pending,exempt,mandatoryOnly):Map.<String,Integer>of();
         var quantities=new TreeMap<String,Integer>(rejected.quantities());var candidates=new ArrayList<KizPurchaseMappingProof.Product>(rejected.candidates());
         try(var connection=Database.getConnection()){
             var products=OzonCategoryStock.verifiedProducts(connection,shop.getId(),pending.stream().flatMap(p->p.items().stream()).toList());
             for(var posting:pending){
                 var skus=posting.items().stream().filter(i->category.getOrDefault(OzonCategoryStock.key(posting.postingNumber(),i.itemIndex()),0)>0).map(OzonPostingItemDto::sku).collect(java.util.stream.Collectors.toSet());
                 OzonRequirementGuard.PreparationPlan plan;
-                try{plan=OzonRequirementGuard.plan(posting,skuMappings,exempt,skus);}
+                try{plan=OzonRequirementGuard.plan(posting,skuMappings,exempt,skus,
+                        mandatoryOnly?Set.copyOf(posting.requirements().mandatoryMarkProductIds()):null);}
                 catch(OzonRequirementGuard.MissingMappingException|OzonRequirementGuard.UnsupportedRequirementException notReady){if(!skus.isEmpty())throw new IOException("OZON_ACCEPT_CATEGORY_ALLOCATION_REVIEW");continue;}
                 // Avoid purchasing for unrelated items when a mixed posting has incomplete Ozon requirements.
                 if(plan.items().stream().anyMatch(item->!item.mandatory())){if(!skus.isEmpty())throw new IOException("OZON_ACCEPT_CATEGORY_ALLOCATION_REVIEW");continue;}
@@ -105,6 +117,11 @@ public final class OzonAcceptanceStockReplenishment {
         },availability);
         if(result.waiting())throw new KizPurchasePendingException(quantities,result,availability);
         if(!result.missing().isEmpty())throw new IOException("OZON_ACCEPT_KIZ_STOCK_REQUIRED");
+    }
+
+    private static boolean needsStock(Shop shop,OzonPostingDto posting,boolean mandatoryOnly){
+        return "awaiting_packaging".equalsIgnoreCase(posting.status())&&(mandatoryOnly
+                ?OzonRequirementGuard.requiresShippingKiz(posting):OzonAcceptanceKizService.requiredBeforeAccept(shop,posting));
     }
 
     private static void addUnique(Map<String,OzonPostingDto> postings,Set<String> conflicting,OzonPostingDto posting){

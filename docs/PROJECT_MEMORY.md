@@ -1,5 +1,9 @@
 # Bộ nhớ dự án VNCode
 
+## 10.12.2026 UTC — gán KIZ sau khi nhận đơn và xuất PDF Ozon FBS
+
+Sửa trên Java `v1.6.14` (`33d178f4`). Tách KIZ tùy chọn khỏi nhận đơn, thêm thao tác gán cho đơn chờ giao và phân loại nhãn theo yêu cầu bắt buộc của Ozon. Lô chứa đơn chưa đủ KIZ vẫn xuất được các đơn đủ điều kiện. [Bàn giao và kiểm thử](validation/2026-12-10-ozon-post-accept-kiz-labels.md).
+
 ## 22.11.2026 MSK — rà soát ổn định trước bản kế tiếp
 
 Đã gom các bản sửa lỗi license và cập nhật, lô WB, phân trang Sản phẩm và sao chép bài, chứng thư CryptoPro và hủy Catalog, tin tức, mẫu in, phạt Ozon và TN VED trên nhánh `design/unslop-audit-20261122`. JavaFX/Linux đạt 102 ca trên mã gộp, JAR kiểm nghiệm khớp lớp và tài nguyên. Chưa nghiệm thu Windows hoặc phát hành. [Báo cáo chi tiết](validation/2026-11-22-vncode-app-stability-audit.md).

@@ -1,6 +1,8 @@
 package com.vncode.app.integration.ozon;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -23,6 +25,11 @@ public final class OzonRequirementGuard {
 
     public static PreparationPlan plan(OzonPostingDto posting,Map<String,String> skuToGtin,
                                        Set<String> exemptSkus,Set<String> categorySkus) {
+        return plan(posting, skuToGtin, exemptSkus, categorySkus, null);
+    }
+
+    static PreparationPlan plan(OzonPostingDto posting, Map<String, String> skuToGtin,
+                                Set<String> exemptSkus, Set<String> categorySkus, Set<String> eligibleProducts) {
         Objects.requireNonNull(posting, "posting");
         Map<String, String> mappings = skuToGtin == null ? Map.of() : Map.copyOf(skuToGtin);
         Set<String> exemptions = exemptSkus == null ? Set.of() : Set.copyOf(exemptSkus);
@@ -36,6 +43,7 @@ public final class OzonRequirementGuard {
         Set<String> optional = Set.copyOf(posting.requirements().optionalMarkProductIds());
         List<RequiredItem> required = new ArrayList<>();
         for (OzonPostingItemDto item : posting.items()) {
+            if (eligibleProducts != null && !eligibleProducts.contains(item.productId())) continue;
             boolean mandatoryMark = mandatory.contains(item.productId());
             boolean optionalMark = optional.contains(item.productId());
             boolean userExempt = !item.sku().isBlank() && exemptions.contains(item.sku());
@@ -62,6 +70,24 @@ public final class OzonRequirementGuard {
         Set<String> mandatory = Set.copyOf(posting.requirements().mandatoryMarkProductIds());
         return posting.items().stream().anyMatch(item -> mandatory.contains(item.productId())
                 || item.sku().isBlank() || !exemptions.contains(item.sku()));
+    }
+
+    public static boolean requiresShippingKiz(OzonPostingDto posting) {
+        return posting != null && !posting.requirements().mandatoryMarkProductIds().isEmpty();
+    }
+
+    static boolean bindingsCover(OzonPostingDto posting, Set<String> products,
+                                 List<OzonExemplarJobRepository.KizBinding> bindings) {
+        record ProductRow(String productId, int itemIndex) {}
+        var counts = new HashMap<ProductRow, Integer>();
+        for (var binding : bindings) counts.merge(new ProductRow(binding.productId(), binding.itemIndex()), 1, Integer::sum);
+        var covered = new HashSet<String>();
+        for (var item : posting.items()) {
+            if (!products.contains(item.productId())) continue;
+            if (counts.getOrDefault(new ProductRow(item.productId(), item.itemIndex()), 0) < item.quantity()) return false;
+            covered.add(item.productId());
+        }
+        return covered.containsAll(products);
     }
 
     /** Recheck a captured plan while the caller holds SQLite's write reservation. */

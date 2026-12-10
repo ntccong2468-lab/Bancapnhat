@@ -56,6 +56,10 @@ public final class OzonShipService {
         return ship(shop,postingNumber,confirmed,null);
     }
     public OzonShipResult ship(Shop shop,String postingNumber,boolean confirmed,KizSourceSelection sources)throws IOException {
+        return ship(shop,postingNumber,confirmed,sources,false);
+    }
+    OzonShipResult ship(Shop shop,String postingNumber,boolean confirmed,KizSourceSelection sources,
+                        boolean deferOptional)throws IOException {
         MarketplaceGuard.requireOzon(shop);
         if (!confirmed) {
             throw new IllegalArgumentException("Explicit confirmation is required before shipping an Ozon posting.");
@@ -64,7 +68,8 @@ public final class OzonShipService {
         if (!blocksShipRetry(priorCheckpoint)) LicenseRuntime.require(Permission.PACKING);
         OzonApiClient api = apiClients.apply(
                 shop.getId(), new OzonCredentials(shop.getClientId(), shop.getApiKey()));
-        OzonPostingDto posting = OzonJson.requirePostingDetail(api.getPosting(postingNumber, true),postingNumber)
+        JsonObject detail=api.getPosting(postingNumber,true,deferOptional);
+        OzonPostingDto posting = OzonJson.requirePostingDetail(detail,postingNumber)
                 .withTrackingOwner(api.syncOwnerFingerprint(shop.getId()));
         postings.upsertDetail(shop.getId(), posting);
         String previousAction = jobs.latestActionStatus(shop.getId(), "ship", posting.postingNumber());
@@ -77,8 +82,15 @@ public final class OzonShipService {
             }
             throw new OzonApiException("reconcile_required", 0, false, true, null);
         }
-        if(OzonAcceptanceKizService.requiredBeforeAccept(shop,posting,sources)) {
-            posting=new OzonAcceptanceKizService(jobs).prepareForReceipt(shop,posting,api,sources);
+        if(deferOptional){
+            var nested=OzonJson.object(detail,"result");
+            if(!OzonJson.hasMandatoryMarkFacts(nested.isEmpty()?detail:nested))
+                throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+        }
+        boolean alreadyMarking=jobs.latestActionStatus(shop.getId(),"accept_kiz",posting.postingNumber())!=null;
+        if((!deferOptional||alreadyMarking||OzonRequirementGuard.requiresShippingKiz(posting))
+                &&OzonAcceptanceKizService.requiredBeforeAccept(shop,posting,sources)) {
+            posting=new OzonAcceptanceKizService(jobs).prepareForReceipt(shop,posting,api,sources,deferOptional);
         }
         if (!posting.canShip()) {
             throw new IllegalStateException("Ozon does not currently allow this posting to be shipped.");
@@ -123,6 +135,21 @@ public final class OzonShipService {
     }
     public OzonShipResult shipPerUnit(Shop shop,String postingNumber,boolean confirmed,KizSourceSelection sources)throws IOException {
         return new OzonUnitShipService(postings,jobs,apiClients).ship(shop,postingNumber,confirmed,sources);
+    }
+
+    /** Optional marking can be added separately while the accepted posting awaits handover. */
+    public OzonShipResult acceptPerUnit(Shop shop, String postingNumber, boolean confirmed,
+                                       KizSourceSelection sources) throws IOException {
+        return new OzonUnitShipService(postings,jobs,apiClients).ship(shop,postingNumber,confirmed,sources,true);
+    }
+
+    public void assignKizAfterAcceptance(Shop shop, String postingNumber, boolean confirmed,
+                                         KizSourceSelection sources) throws IOException {
+        MarketplaceGuard.requireOzon(shop);
+        if (!confirmed) throw new IllegalArgumentException("Explicit Ozon KIZ confirmation is required.");
+        com.vncode.app.integration.listing.ListingIdentity.require(shop);
+        var api = apiClients.apply(shop.getId(),new OzonCredentials(shop.getClientId(),shop.getApiKey()));
+        new OzonAcceptanceKizService(jobs).assignAfterAcceptance(shop,postingNumber,api,sources);
     }
 
     /** Persisted native IDs for a pending report, never guessed from the source number. */

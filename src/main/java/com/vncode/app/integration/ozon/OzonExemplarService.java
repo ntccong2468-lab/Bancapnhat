@@ -238,6 +238,7 @@ public final class OzonExemplarService {
             var local=stageForPrint(number);return confirmPurchasedForPrint(number,local);
         }
         public OzonPreparationResult confirmPurchasedForPrint(String number,OzonPreparationResult local)throws IOException{
+            if("NOT_REQUIRED".equals(local.stage()))return local;
             confirmPurchasedForPrint(number);
             var job=jobs.find(shop.getId(),number);
             if(job!=null&&OzonPurchasedKizAssignment.required(shop,job,sources))
@@ -248,7 +249,8 @@ public final class OzonExemplarService {
             var job=jobs.find(shop.getId(),number);
             if(!OzonPurchasedKizAssignment.required(shop,job,sources))return;
             if(OzonPurchasedKizAssignment.acceptedProof(shop,job))return;
-            new OzonAcceptanceKizService(jobs).confirmPurchasedForPrint(shop,readDetail(number),api,sources);
+            new OzonAcceptanceKizService(jobs).confirmPurchasedForPrint(shop,
+                    readDetail(number,confirmed&&job.stage()!=OzonExemplarJobStage.ACCEPTED),api,sources,confirmed);
         }
 
         /** Only an observed rejection or a durable replacement intent can start a remote repair. */
@@ -260,7 +262,8 @@ public final class OzonExemplarService {
             if(new OzonAcceptanceKizReplacement().active(shop,job)==null&&marks.stream().noneMatch(m->
                     m.state()==com.vncode.app.features.kiz.status.Kn3Mark.State.REJECTED
                     &&bound.stream().anyMatch(b->OzonAcceptanceKizReplacement.matches(b,m))))return false;
-            return new OzonAcceptanceKizService(jobs).repairRejectedForPrint(shop,readDetail(number),api,sources);
+            return new OzonAcceptanceKizService(jobs).repairRejectedForPrint(shop,
+                    readDetail(number,confirmed&&job.stage()!=OzonExemplarJobStage.ACCEPTED),api,sources);
         }
 
         /** Fresh paginated reads, filtered by native order number. Missing/legacy rows use get. */
@@ -290,6 +293,7 @@ public final class OzonExemplarService {
                         if(!wanted.contains(posting.postingNumber()))continue;
                         if(!raw.has("requirements")||!raw.get("requirements").isJsonObject()
                                 ||!raw.has("optional")||!raw.get("optional").isJsonObject())continue;
+                        if(confirmed&&!OzonJson.hasMandatoryMarkFacts(raw))continue;
                         if(fresh.putIfAbsent(posting.postingNumber(),posting.withTrackingOwner(api.syncOwnerFingerprint(shop.getId())))!=null)
                             throw new IOException("OZON_PRINT_DUPLICATE_POSTING");
                     }
@@ -302,8 +306,16 @@ public final class OzonExemplarService {
         }
 
         private OzonPostingDto readDetail(String number) throws IOException {
+            return readDetail(number,confirmed);
+        }
+
+        private OzonPostingDto readDetail(String number,boolean requireMandatoryFacts) throws IOException {
             ListingIdentity.require(shop);
-            OzonPostingDto posting = OzonJson.requirePostingDetail(api.getPosting(number, true),number)
+            var raw=api.getPosting(number,true);
+            var detail=OzonJson.object(raw,"result");
+            if(requireMandatoryFacts&&!OzonJson.hasMandatoryMarkFacts(detail.isEmpty()?raw:detail))
+                throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+            OzonPostingDto posting = OzonJson.requirePostingDetail(raw,number)
                     .withTrackingOwner(api.syncOwnerFingerprint(shop.getId()));
             if (!number.equals(posting.postingNumber())) {
                 throw new IOException("Ozon returned a different posting from the confirmed selection.");
@@ -342,10 +354,13 @@ public final class OzonExemplarService {
                 return ShopOperationCoordinator.withActiveShop(shop.getId(), () -> {
                     ListingIdentity.require(shop);
                     postings.upsertDetail(shop.getId(), posting);
+                    Set<String> required = operation.confirmed ? Set.copyOf(posting.requirements().mandatoryMarkProductIds()) : null;
+                    if(required!=null&&required.isEmpty())
+                        return new OzonPreparationResult(safePosting,"NOT_REQUIRED",0,true,false,"");
                     var categorySkus=new java.util.HashSet<>(operation.sources!=null&&!operation.sources.purchased()?posting.items().stream().map(OzonPostingItemDto::sku).collect(java.util.stream.Collectors.toSet()):operation.sources!=null&&!operation.sources.sellerImported()?Set.<String>of():OzonCategoryStock.categorySkus(shop.getId(),posting.items().stream().map(OzonPostingItemDto::sku).toList()));
                     categorySkus.addAll(OzonCategoryStock.reservedCategorySkus(shop.getId(),posting,priorJob));
                     OzonRequirementGuard.PreparationPlan plan = OzonRequirementGuard.plan(
-                            posting, operation.skuMappings, operation.exemptions, categorySkus);
+                            posting, operation.skuMappings, operation.exemptions, categorySkus, required);
                     if (plan.exemplarCount() == 0) {
                         if (priorJob != null && priorJob.stage() != OzonExemplarJobStage.ACCEPTED
                                 && jobs.bindingCounts(shop.getId(), List.of(priorJob.id())).getOrDefault(priorJob.id(), 0) > 0) {

@@ -1,6 +1,12 @@
 # Điểm tiếp tục cho AI — VN Code
 
-Cập nhật: **22.11.2026 MSK (UTC+03:00)**. Đối chiếu Git/Latest trước thao tác tiếp theo. [Chỉ mục](README.md) · [Lịch sử checkpoint giữ nguyên](CURRENT-history-through-2026-11-09.md).
+Cập nhật **10.12.2026 UTC**. Đối chiếu Git/Latest trước thao tác tiếp theo. [Chỉ mục](README.md) · [Lịch sử checkpoint giữ nguyên](CURRENT-history-through-2026-11-09.md).
+
+## 10.12.2026 — Ozon FBS trên Java 1.6.14
+
+- Nhánh `fix/ozon-post-accept-kiz-labels` xuất phát từ tag `v1.6.14` (`33d178f4`). Chuyển việc gán KIZ tùy chọn sang thao tác trên đơn chờ giao. Gán bằng kho đã chọn và đọc trạng thái đúng mã, sản phẩm và exemplar trước khi xác nhận thành công.
+- PDF nhãn gửi dùng yêu cầu bắt buộc từ Ozon. Đơn thường dùng trang vận chuyển gốc. Đơn bắt buộc có trang kết hợp barcode sản phẩm và KIZ kèm trang vận chuyển. Báo riêng đơn chưa xuất đủ nhãn. [Bàn giao](../validation/2026-12-10-ozon-post-accept-kiz-labels.md).
+- Lượt hồi quy Ozon đạt 225 ca trên JavaFX/Linux. Chưa nghiệm thu trên Windows hoặc tài khoản seller. GitHub Latest vẫn là `v1.6.14`. [Bằng chứng kiểm thử](../validation/2026-12-10-ozon-post-accept-kiz-labels.md#kiểm-thử).
 
 ## 22.11.2026 — rà lỗi toàn app cho bản kế tiếp
 

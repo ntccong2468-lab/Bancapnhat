@@ -701,8 +701,10 @@ class OzonPrintBundleServiceTest {
         assertTrue(result.successful().isEmpty());assertEquals(java.util.Set.of("POST-1","POST-2"),result.waiting());assertEquals(result.waiting(),result.failures().keySet());assertEquals("0",scalar("SELECT count(*) FROM ozon_fbs_print_receipts"));
     }
 
-    @Test void wholeTaskIsDownloadedOnceAndExportsOnlyShippingAndVerifiedCombinedLabels()throws Exception {
-        seedPosting(1);seedValidatedExemplar(RAW_KIZ);seedUnmarkedPosting("POST-2","SKU-2","offer-2");
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void wholeTaskIsDownloadedOnceAndExportsOnlyShippingAndVerifiedCombinedLabels(boolean shippingRequirements)throws Exception {
+        seedPosting(1,shippingRequirements);seedValidatedExemplar(RAW_KIZ);seedUnmarkedPosting("POST-2","SKU-2","offer-2");
         var batchFile=temporaryDirectory.resolve("whole-source.pdf");
         try(var original=new PdfDocument(new com.itextpdf.kernel.pdf.PdfReader(officialPdf.toFile()));
             var batch=new PdfDocument(new PdfWriter(batchFile.toFile()))){
@@ -719,12 +721,22 @@ class OzonPrintBundleServiceTest {
             public OzonPrintBundleService.WholeCarrierBatch wholeBatch(Shop owner,String number){batches.incrementAndGet();return new OzonPrintBundleService.WholeCarrierBatch(source,batchFile.toFile(),List.of(1,2,3,4),List.of("POST-1","POST-2"),java.util.Set.of());}
             public void close(){source.close();}
         };
-        var exporter=new OzonPrintBundleService(new OzonPostingRepository(),new OzonExemplarJobRepository(),
-                (owner,number)->{throw new AssertionError("Do not repeat existing KIZ preparation or prepare blocked KIZ");},downloader);
+        var preparation=new OzonPrintBundleService.Preparation(){
+            @Override public OzonPreparationResult prepare(Shop owner,String number){
+                if(!shippingRequirements)throw new AssertionError("Do not repeat existing KIZ preparation or prepare blocked KIZ");
+                return "POST-1".equals(number)?new OzonPreparationResult(number,"VALIDATED",1,true,false,"")
+                        :new OzonPreparationResult(number,"NOT_REQUIRED",0,true,false,"");
+            }
+            @Override public boolean refreshEveryNewPrint(){return shippingRequirements;}
+            @Override public boolean requireMandatoryLabels(){return shippingRequirements;}
+        };
+        var exporter=new OzonPrintBundleService(new OzonPostingRepository(),new OzonExemplarJobRepository(),preparation,downloader);
         new com.vncode.app.features.supply.OrderSortPreferenceService().save(new com.vncode.app.features.supply.OrderSortOptions(false,false,false,false));
         var labels=temporaryDirectory.resolve("whole-with-kiz.pdf");
-        var result=exporter.exportRequested(shop,List.of("POST-2","POST-1"),labels.toFile(),temporaryDirectory.resolve("whole-with-kiz-pick.pdf").toFile(),null,java.util.Map.of("POST-2","MAPPING_MISSING"));
-        assertEquals(List.of("POST-1","POST-2"),result.successful());assertEquals(1,result.kizPages());assertEquals(3,result.totalPages());assertEquals(java.util.Set.of("POST-2"),result.carrierOnly().keySet());
+        var priorWarnings=shippingRequirements?Map.<String,String>of():Map.of("POST-2","MAPPING_MISSING");
+        var result=exporter.exportRequested(shop,List.of("POST-2","POST-1"),labels.toFile(),temporaryDirectory.resolve("whole-with-kiz-pick.pdf").toFile(),null,priorWarnings);
+        assertEquals(List.of("POST-1","POST-2"),result.successful());assertEquals(1,result.kizPages());assertEquals(3,result.totalPages());
+        assertEquals(priorWarnings.keySet(),result.carrierOnly().keySet());
         assertEquals(1,batches.get(),"Keep the grouped download flow even without KIZ for one posting");
         try(var output=Loader.loadPDF(labels.toFile())){
             assertEquals(3,output.getNumberOfPages());assertPageMillimeters(output,1,58,40);
@@ -734,6 +746,8 @@ class OzonPrintBundleServiceTest {
             assertTrue(pageText(output,0).contains("POST-1"));assertTrue(pageText(output,2).contains("POST-2"));
             assertTrue(pageText(output,0).contains("shipping"));assertTrue(pageText(output,2).contains("shipping"));
             assertEquals(PRODUCT_BARCODE,decodeProductBarcode(output,1,203));
+            assertEquals(KizService.scannerSafeCode(RAW_KIZ),
+                    KizService.scannerSafeCode(decodeRenderedDataMatrixResult(output,1,203).getText()));
         }
         try(var official=new PdfDocument(new com.itextpdf.kernel.pdf.PdfReader(batchFile.toFile()));
             var output=new PdfDocument(new com.itextpdf.kernel.pdf.PdfReader(labels.toFile()))){
@@ -744,6 +758,55 @@ class OzonPrintBundleServiceTest {
             assertEquals(official.getPage(2).getPageSize().toString(),output.getPage(1).getPageSize().toString());
         }
         assertEquals("CONSUMED",scalar("SELECT status FROM kiz_codes WHERE id=100"));assertEquals("2",scalar("SELECT count(*) FROM ozon_fbs_print_receipts"));assertTrue(source.isClosed());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void shippingPdfKeepsPlainOrderAndReportsMandatoryOrderWithoutKiz(boolean wholeBatch)throws Exception {
+        seedPosting(1,true);
+        seedUnmarkedPosting("POST-2","SKU-2","offer-2");
+        var preparation=new OzonPrintBundleService.Preparation(){
+            @Override public OzonPreparationResult prepare(Shop owner,String number)throws IOException{
+                if("POST-1".equals(number))throw new IOException("OZON_ACCEPT_KIZ_STOCK_REQUIRED");
+                return new OzonPreparationResult(number,"NOT_REQUIRED",0,true,false,"");
+            }
+            @Override public boolean refreshEveryNewPrint(){return true;}
+            @Override public boolean requireMandatoryLabels(){return true;}
+        };
+        var sourceFile=temporaryDirectory.resolve("shipping-valid-and-blocked.pdf").toFile();
+        try(var original=new PdfDocument(new com.itextpdf.kernel.pdf.PdfReader(officialPdf.toFile()));
+            var carrier=new PdfDocument(new PdfWriter(sourceFile))){
+            original.copyPagesTo(List.of(1,1),carrier);
+            for(int page=1;page<=2;page++)new PdfCanvas(carrier.getPage(page)).beginText().setFontAndSize(PdfFontFactory.createFont(),9)
+                    .moveText(10,40).showText("POST-"+page).endText();
+        }
+        var source=new PdfDocument(new com.itextpdf.kernel.pdf.PdfReader(sourceFile));
+        var downloader=new OzonPrintBundleService.OfficialLabelDownloader(){
+            @Override public File download(Shop owner,String number,File target)throws IOException{
+                assertFalse(wholeBatch);
+                assertEquals("POST-2",number);
+                try(var carrier=new PdfDocument(new PdfWriter(target))){source.copyPagesTo(2,2,carrier);}
+                return target;
+            }
+            @Override public boolean supportsWholeBatches(){return wholeBatch;}
+            @Override public OzonPrintBundleService.WholeCarrierBatch wholeBatch(Shop owner,String number){
+                return new OzonPrintBundleService.WholeCarrierBatch(source,sourceFile,List.of(1,2),List.of("POST-1","POST-2"),Set.of());
+            }
+            @Override public void close(){source.close();}
+        };
+        var exporter=new OzonPrintBundleService(new OzonPostingRepository(),new OzonExemplarJobRepository(),preparation,downloader);
+        var labels=temporaryDirectory.resolve("shipping-only-valid.pdf");
+        var result=exporter.exportRequested(shop,List.of("POST-1","POST-2"),labels.toFile(),
+                temporaryDirectory.resolve("shipping-only-valid-pick.pdf").toFile(),null,Map.of());
+        assertEquals(List.of("POST-2"),result.successful());
+        assertEquals(Set.of("POST-1"),result.failures().keySet());
+        assertTrue(result.carrierOnly().isEmpty());
+        assertEquals(0,result.kizPages());
+        try(var output=Loader.loadPDF(labels.toFile())){
+            assertEquals(1,output.getNumberOfPages());
+            assertTrue(pageText(output,0).contains("POST-2"));
+            assertFalse(pageText(output,0).contains("POST-1"));
+        }
     }
 
     @Test void opaqueWholeTaskKeepsCarrierPagesButNeverPairsOrConsumesReservedKiz()throws Exception {

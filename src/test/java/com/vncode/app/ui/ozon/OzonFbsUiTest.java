@@ -44,6 +44,10 @@ class OzonFbsUiTest {
                             .map(CheckBox.class::cast).anyMatch(check->check.getAccessibleText()!=null&&check.getAccessibleText().contains("90000000-0001-1")),"The per-order selector identifies the exact posting");
                     if(prefix.equals("packing")||prefix.equals("printed"))assertTrue(table.lookupAll(".fbo-row-print-button").stream().filter(Button.class::isInstance)
                             .map(Button.class::cast).anyMatch(button->button.getAccessibleText()!=null&&button.getAccessibleText().contains("90000000-0001-1")&&button.getTooltip()!=null),"The per-order print action identifies the exact posting");
+                    var postingRow=table.lookupAll(".table-row-cell").stream().filter(node->node instanceof TableRow<?> row
+                            &&row.getItem() instanceof OzonPostingDto).map(node->(TableRow<?>)node).findFirst().orElseThrow();
+                    assertEquals(prefix.equals("packing")||prefix.equals("printed"),postingRow.getContextMenu()!=null,
+                            "The KIZ action is available on postings awaiting handover");
                     assertTrue(((Button)loader.getNamespace().get("printAllButton")).isVisible()==prefix.equals("packing"));return null;
                 });
             }

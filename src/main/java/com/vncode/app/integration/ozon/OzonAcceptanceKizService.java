@@ -13,6 +13,7 @@ import java.util.*;
 
 /** Assembly is allowed only after Ozon confirms the exact reserved marks, not after a local print. */
 final class OzonAcceptanceKizService {
+    static final String OPTIONAL_AFTER_ACCEPTANCE = "optional_kiz_after_acceptance";
     // A bad stock file must not monopolize an entire receipt batch. Resume through
     // the same durable job on the next automatic pass, never a cached manual target.
     static final int MAX_MARK_ATTEMPTS = 8;
@@ -22,7 +23,16 @@ final class OzonAcceptanceKizService {
 
     /** A refused optional mark must not block a shipment Ozon explicitly permits without it. */
     OzonPostingDto prepareForReceipt(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources)throws IOException {
-        try{ensure(shop,posting,api,sources);}
+        return prepareForReceipt(shop,posting,api,sources,false);
+    }
+
+    OzonPostingDto prepareForReceipt(Shop shop,OzonPostingDto posting,OzonApiClient api,
+                                    KizSourceSelection sources,boolean mandatoryOnly)throws IOException {
+        try{
+            if (mandatoryOnly && OzonRequirementGuard.requiresShippingKiz(posting)) {
+                ensureRequired(shop,posting,api,sources,Set.copyOf(posting.requirements().mandatoryMarkProductIds()));
+            } else ensure(shop,posting,api,sources);
+        }
         catch(IOException|OzonRequirementGuard.MissingMappingException failure){
             if(!posting.requirements().mandatoryMarkProductIds().isEmpty()||!optionalFailure(failure))throw failure;
             ListingIdentity.require(shop);
@@ -75,8 +85,52 @@ final class OzonAcceptanceKizService {
         if(!requiredBeforeAccept(shop,posting,sources))return;
         ensureRequired(shop,posting,api,sources);
     }
+
+    /** A separate, confirmed operation for an accepted posting. It never submits a shipment. */
+    void assignAfterAcceptance(Shop shop,String number,OzonApiClient api,KizSourceSelection sources)throws IOException {
+        ListingIdentity.require(shop);LicenseRuntime.require(Permission.PACKING);
+        var response=api.getPosting(number,true,true);
+        var posting=OzonJson.requirePostingDetail(response,number).withTrackingOwner(api.syncOwnerFingerprint(shop.getId()));
+        if(!"awaiting_deliver".equals(posting.status()))throw new IOException("OZON_ACCEPT_KIZ_POSTING_NOT_READY");
+        var detail=OzonJson.object(response,"result");if(detail.isEmpty())detail=response;
+        var requirements=OzonJson.object(detail,"requirements");
+        var optional=OzonJson.object(detail,"optional").get("products_with_possible_mandatory_mark");
+        if(optional==null)optional=requirements.get("products_requiring_optional_mark");
+        if(!OzonUnitShipService.validMarkIds(requirements.get("products_requiring_mandatory_mark"))
+                ||optional!=null&&!OzonUnitShipService.validMarkIds(optional))
+            throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+        var mandatory=Set.copyOf(posting.requirements().mandatoryMarkProductIds());
+        var possible=Set.copyOf(posting.requirements().optionalMarkProductIds());
+        var exempt=new OzonProductKizPolicyRepository().findExemptSkus(shop.getId());
+        var eligible=new HashSet<>(mandatory);
+        posting.items().stream().filter(item->possible.contains(item.productId())&&!exempt.contains(item.sku()))
+                .map(OzonPostingItemDto::productId).forEach(eligible::add);
+        var existing=jobs.find(shop.getId(),number);
+        boolean previousOptionalAssignment=jobs.latestActionStatus(shop.getId(),OPTIONAL_AFTER_ACCEPTANCE,number)!=null;
+        if(eligible.isEmpty()){
+            // Ozon can stop advertising possible marking after submission. Only
+            // reconcile an exact prior assignment in that case, without another set.
+            if(!previousOptionalAssignment||existing==null||existing.stage()!=OzonExemplarJobStage.ACCEPTED
+                    &&(existing.mutationAttemptedAt()==null||existing.mutationAttemptedAt().isBlank()))
+                throw new IOException("OZON_ACCEPT_KIZ_NOT_APPLICABLE");
+            new OzonPostingRepository().upsertDetail(shop.getId(),posting);
+            verify(shop,posting,api,existing);
+            return;
+        }
+        if(existing!=null&&existing.stage()==OzonExemplarJobStage.ACCEPTED){
+            if(!OzonRequirementGuard.bindingsCover(posting,eligible,jobs.bindings(existing.id())))
+                throw new IOException("OZON_ACCEPT_KIZ_EXISTING_MARKS");
+            new OzonPostingRepository().upsertDetail(shop.getId(),posting);
+            verify(shop,posting,api,existing);
+            return;
+        }
+        if(mandatory.isEmpty()&&!previousOptionalAssignment)
+            jobs.logAction(shop.getId(),OPTIONAL_AFTER_ACCEPTANCE,number,"optional",null,null);
+        ensureRequired(shop,posting,api,sources,eligible);
+    }
     /** Explicit paid print assignment: local print receipts never substitute for Ozon readback. */
-    void confirmPurchasedForPrint(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources)throws IOException {
+    void confirmPurchasedForPrint(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources,
+                                  boolean mandatoryOnly)throws IOException {
         ListingIdentity.require(shop);LicenseRuntime.require(Permission.PACKING);
         var job=jobs.find(shop.getId(),posting.postingNumber());
         if(!OzonPurchasedKizAssignment.required(shop,job,sources))return;
@@ -87,7 +141,9 @@ final class OzonAcceptanceKizService {
             verify(shop,posting,api,job);
         }else{
             OzonPurchasedKizAssignment.requireCurrentPaidBindings(shop,posting,job,sources);
-            ensureRequired(shop,posting,api,sources);
+            var required=mandatoryOnly?Set.copyOf(posting.requirements().mandatoryMarkProductIds()):null;
+            if(required!=null&&required.isEmpty())throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+            ensureRequired(shop,posting,api,sources,required);
         }
         job=jobs.find(shop.getId(),posting.postingNumber());
         OzonPurchasedKizAssignment.recordAcceptedReadback(shop,job);
@@ -104,7 +160,9 @@ final class OzonAcceptanceKizService {
         if(!rejected&&new OzonAcceptanceKizReplacement().active(shop,job)==null)return false;
         ListingIdentity.require(shop);LicenseRuntime.require(Permission.PACKING);
         new OzonPostingRepository().upsertDetail(shop.getId(),posting);
-        try{ensureRequired(shop,posting,api,sources);}
+        var boundProducts=bound.stream().map(OzonExemplarJobRepository.KizBinding::productId)
+                .collect(java.util.stream.Collectors.toSet());
+        try{ensureRequired(shop,posting,api,sources,boundProducts);}
         catch(IOException failure){
             // A definitive refusal may still be printed locally with its exact held code.
             // Ambiguous submissions/pending verification must retain their recovery boundary.
@@ -113,6 +171,11 @@ final class OzonAcceptanceKizService {
         return true;
     }
     private void ensureRequired(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources)throws IOException {
+        ensureRequired(shop,posting,api,sources,null);
+    }
+
+    private void ensureRequired(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources,
+                                Set<String> eligibleProducts)throws IOException {
         var terminal=jobs.find(shop.getId(),posting.postingNumber());
         if(terminal!=null&&terminal.stage()==OzonExemplarJobStage.ACCEPTED&&OzonPurchasedKizAssignment.required(shop,terminal,sources)){
             ListingIdentity.require(shop);LicenseRuntime.require(Permission.PACKING);
@@ -142,7 +205,7 @@ final class OzonAcceptanceKizService {
                     }
                 }
                 if(ticket!=null&&ticket.state().equals("PREPARED"))sendPreparedReplacement(shop,posting,api,job,ticket,replacements,sources);
-                ensureOnce(shop,posting,api,sources);
+                ensureOnce(shop,posting,api,sources,eligibleProducts);
                 return;
             }catch(RejectedMarks failure){
                 if(attempt+1==MAX_MARK_ATTEMPTS||System.nanoTime()-started>=REPLACEMENT_WINDOW_NANOS){
@@ -162,7 +225,8 @@ final class OzonAcceptanceKizService {
         }
         throw new IOException("OZON_ACCEPT_KIZ_RETRY_LIMIT");
     }
-    private void ensureOnce(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources)throws IOException {
+    private void ensureOnce(Shop shop,OzonPostingDto posting,OzonApiClient api,KizSourceSelection sources,
+                            Set<String> eligibleProducts)throws IOException {
         if(sources!=null&&!sources.anySelected())throw new IOException("OZON_ACCEPT_KIZ_SOURCE_REQUIRED");
         ListingIdentity.require(shop);LicenseRuntime.require(Permission.PACKING);
         new OzonPostingRepository().upsertDetail(shop.getId(),posting);
@@ -184,7 +248,7 @@ final class OzonAcceptanceKizService {
         var skuMappings=sources!=null&&!sources.purchased()?Map.<String,String>of():
                 new OzonProductGtinMappingRepository().findResolvedBySku(shop.getId());
         var plan=OzonRequirementGuard.plan(posting,skuMappings,
-                new OzonProductKizPolicyRepository().findExemptSkus(shop.getId()),categorySkus);
+                new OzonProductKizPolicyRepository().findExemptSkus(shop.getId()),categorySkus,eligibleProducts);
         var local=jobs.stageLocalForPrint(shop.getId(),plan,sources,()->{ListingIdentity.require(shop);LicenseRuntime.require(Permission.PACKING);},
                 ()->OzonRequirementGuard.requireCurrentPurchasedMappings(shop.getId(),plan,sources),OzonPurchasedKizStock.purchaseIntent(shop,sources));
         var job=local.job();
@@ -251,12 +315,18 @@ final class OzonAcceptanceKizService {
             boolean same=marks.size()==bindings.size()&&bindings.stream().allMatch(binding->marks.stream().anyMatch(mark->
                     mark.productId().equals(binding.productId())&&mark.exemplarId().equals(binding.exemplarId())
                             &&mark.fingerprint().equals(Kn3Mark.fingerprint(binding.rawCode()))&&mark.state()==Kn3Mark.State.ACCEPTED));
-            if(same&&OzonExemplarJson.status(raw,bindings.size()).accepted()) {
-                if(job.stage()==OzonExemplarJobStage.SET_PENDING)job=jobs.transition(job,OzonExemplarJobStage.VERIFYING,job.requestFingerprint(),null,false);
-                if(job.stage()==OzonExemplarJobStage.VERIFYING||job.stage()==OzonExemplarJobStage.RECONCILE_REQUIRED)jobs.consumeAccepted(job,marks);
-                new OzonAcceptanceKizReplacement().settle(shop,job,marks);
-                jobs.logAction(shop.getId(),"accept_kiz",posting.postingNumber(),"reconciled",null,job.requestFingerprint());
-                return;
+            if(same){
+                var status=OzonExemplarJson.status(raw,bindings.size());
+                // Posting marks can pass after receipt without offering assembly again.
+                boolean confirmedAfterReceipt="awaiting_deliver".equals(posting.status())
+                        &&status.hasRemoteMarks()&&status.allMarksPassed()&&!status.rejected();
+                if(status.accepted()||confirmedAfterReceipt){
+                    if(job.stage()==OzonExemplarJobStage.SET_PENDING)job=jobs.transition(job,OzonExemplarJobStage.VERIFYING,job.requestFingerprint(),null,false);
+                    if(job.stage()==OzonExemplarJobStage.VERIFYING||job.stage()==OzonExemplarJobStage.RECONCILE_REQUIRED)jobs.consumeAccepted(job,marks);
+                    new OzonAcceptanceKizReplacement().settle(shop,job,marks);
+                    jobs.logAction(shop.getId(),"accept_kiz",posting.postingNumber(),"reconciled",null,job.requestFingerprint());
+                    return;
+                }
             }
             if(attempt<7)try{Thread.sleep(250);}catch(InterruptedException stopped){Thread.currentThread().interrupt();throw new IOException("OZON_ACCEPT_KIZ_PENDING",stopped);}
         }

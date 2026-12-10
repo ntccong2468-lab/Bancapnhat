@@ -14,6 +14,8 @@ import java.sql.Statement;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executor;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.MockResponse;
@@ -220,13 +222,17 @@ class OzonExemplarWorkflowTest {
         CountDownLatch ready = new CountDownLatch(2);
         CountDownLatch start = new CountDownLatch(1);
 
-        CompletableFuture<OzonPreparationResult> first = prepareAsync(service, ready, start);
-        CompletableFuture<OzonPreparationResult> second = prepareAsync(service, ready, start);
-        assertTrue(ready.await(1, TimeUnit.SECONDS));
-        start.countDown();
-
-        assertEquals("VALIDATED", first.join().stage());
-        assertEquals("VALIDATED", second.join().stage());
+        try (var workers = Executors.newFixedThreadPool(2)) {
+            var first = prepareAsync(service, ready, start, workers);
+            var second = prepareAsync(service, ready, start, workers);
+            try {
+                assertTrue(ready.await(5, TimeUnit.SECONDS));
+            } finally {
+                start.countDown();
+            }
+            assertEquals("VALIDATED", first.get(5, TimeUnit.SECONDS).stage());
+            assertEquals("VALIDATED", second.get(5, TimeUnit.SECONDS).stage());
+        }
         assertEquals(2, server.getRequestCount());
         assertEquals(1, count("SELECT COUNT(*) FROM ozon_exemplars"));
         assertEquals(1, count("SELECT COUNT(*) FROM kiz_codes WHERE status='RESERVED'"));
@@ -329,16 +335,16 @@ class OzonExemplarWorkflowTest {
     }
 
     private CompletableFuture<OzonPreparationResult> prepareAsync(
-            OzonExemplarService service, CountDownLatch ready, CountDownLatch start) {
+            OzonExemplarService service, CountDownLatch ready, CountDownLatch start, Executor executor) {
         return CompletableFuture.supplyAsync(() -> {
             ready.countDown();
             try {
-                assertTrue(start.await(1, TimeUnit.SECONDS));
+                assertTrue(start.await(5, TimeUnit.SECONDS));
                 return service.prepare(shop, "POST-1");
             } catch (Exception exception) {
                 throw new RuntimeException(exception);
             }
-        });
+        }, executor);
     }
 
     private RecordedRequest takeRequest() throws Exception {

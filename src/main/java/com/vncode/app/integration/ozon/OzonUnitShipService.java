@@ -85,6 +85,11 @@ final class OzonUnitShipService {
         return ship(shop,number,confirmed,null);
     }
     OzonShipResult ship(Shop shop,String number,boolean confirmed,KizSourceSelection sources)throws IOException {
+        return ship(shop,number,confirmed,sources,false);
+    }
+
+    OzonShipResult ship(Shop shop,String number,boolean confirmed,KizSourceSelection sources,
+                        boolean deferOptional)throws IOException {
         MarketplaceGuard.requireOzon(shop);if(!confirmed)throw new IllegalArgumentException("Explicit confirmation is required before accepting Ozon postings.");
         ListingIdentity.require(shop);number=OzonApiClient.requireExternalId(number,"posting number");
         var receipt=receipts.find(shop,number);
@@ -93,7 +98,7 @@ final class OzonUnitShipService {
         if(receipt==null&&receipts.pendingParentOfChild(shop,number)!=null)
             throw new OzonApiException("reconcile_required",0,false,true,null);
         var api=clients.apply(shop.getId(),new OzonCredentials(shop.getClientId(),shop.getApiKey()));
-        if(receipt!=null&&!receipt.state().equals("REJECTED"))return splitOnly(receipt)?finishMarkedSplit(shop,api,receipt):reconcile(shop,api,receipt,true);
+        if(receipt!=null&&!receipt.state().equals("REJECTED"))return splitOnly(receipt)?finishMarkedSplit(shop,api,receipt,deferOptional):reconcile(shop,api,receipt,true);
         LicenseRuntime.require(Permission.PACKING);
         var raw=api.getPosting(number,true,true);
         var source=OzonJson.requirePostingDetail(raw,number).withTrackingOwner(api.syncOwnerFingerprint(shop.getId()));
@@ -108,19 +113,25 @@ final class OzonUnitShipService {
         if(optional==null)optional=requirements.get("products_requiring_optional_mark");
         if(!validMarkIds(mandatory))
             throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
-        if(optional==null||!optional.isJsonArray()) {
-            var mandatoryIds=new HashSet<>(OzonJson.strings(mandatory));
-            if(source.items().stream().anyMatch(item->!mandatoryIds.contains(item.productId())))
-                throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
-        } else if(!validMarkIds(optional))throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+        var oldMarkJob=deferOptional?jobs.find(shop.getId(),number):null;
+        boolean alreadyMarking=deferOptional&&(jobs.latestActionStatus(shop.getId(),"accept_kiz",number)!=null
+                ||oldMarkJob!=null&&oldMarkJob.mutationAttemptedAt()!=null&&!oldMarkJob.mutationAttemptedAt().isBlank());
+        if(!deferOptional||alreadyMarking){
+            if(optional==null||!optional.isJsonArray()) {
+                var mandatoryIds=new HashSet<>(OzonJson.strings(mandatory));
+                if(source.items().stream().anyMatch(item->!mandatoryIds.contains(item.productId())))
+                    throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+            } else if(!validMarkIds(optional))throw new IOException("OZON_ACCEPT_KIZ_REQUIREMENTS_UNVERIFIED");
+        }
         // A split response can be lost before children are recorded. If this
         // posting shares the unfinished parent order/warehouse, keep it pending
         // until the original split is reconciled instead of allocating anew.
         if(receipts.pendingParentForPosting(shop,source)!=null)
             throw new OzonApiException("reconcile_required",0,false,true,null);
-        if(OzonAcceptanceKizService.requiredBeforeAccept(shop,source,sources)) {
-            if(OzonPackageBuilder.unitCount(source)>1)return startMarkedSplit(shop,api,source,raw,sources);
-            source=new OzonAcceptanceKizService(jobs).prepareForReceipt(shop,source,api,sources);
+        if((!deferOptional||alreadyMarking||OzonRequirementGuard.requiresShippingKiz(source))
+                &&OzonAcceptanceKizService.requiredBeforeAccept(shop,source,sources)) {
+            if(OzonPackageBuilder.unitCount(source)>1)return startMarkedSplit(shop,api,source,raw,sources,deferOptional);
+            source=new OzonAcceptanceKizService(jobs).prepareForReceipt(shop,source,api,sources,deferOptional);
         }
         if(!source.canShip()||!"awaiting_packaging".equals(source.status()))throw new IllegalStateException("OZON_SPLIT_NOT_SHIPPABLE");
         if(source.orderId().isBlank()||source.warehouseId().isBlank())throw new IllegalStateException("OZON_SPLIT_MISSING_IDENTITY");
@@ -148,7 +159,7 @@ final class OzonUnitShipService {
     private static boolean splitOnly(OzonUnitShipRepository.Receipt receipt) {
         return JsonParser.parseString(receipt.request()).getAsJsonObject().has("postings");
     }
-    private OzonShipResult startMarkedSplit(Shop shop,OzonApiClient api,OzonPostingDto source,JsonObject raw,KizSourceSelection sources)throws IOException {
+    private OzonShipResult startMarkedSplit(Shop shop,OzonApiClient api,OzonPostingDto source,JsonObject raw,KizSourceSelection sources,boolean deferOptional)throws IOException {
         if(!"awaiting_packaging".equals(source.status()))throw new IllegalStateException("OZON_SPLIT_NOT_SHIPPABLE");
         if(source.orderId().isBlank()||source.warehouseId().isBlank())throw new IllegalStateException("OZON_SPLIT_MISSING_IDENTITY");
         if(containsMarks(OzonJson.object(raw,"result")))throw new IllegalStateException("OZON_SPLIT_HAS_BOUND_KIZ");
@@ -173,9 +184,9 @@ final class OzonUnitShipService {
                 receipts.update(shop,source.postingNumber(),"REJECTED",null);throw denied;
             } catch(IOException failure) {receipts.update(shop,source.postingNumber(),"AMBIGUOUS",null);throw failure;}
         }
-        return finishMarkedSplit(shop,api,receipts.find(shop,source.postingNumber()));
+        return finishMarkedSplit(shop,api,receipts.find(shop,source.postingNumber()),deferOptional);
     }
-    private OzonShipResult finishMarkedSplit(Shop shop,OzonApiClient api,OzonUnitShipRepository.Receipt receipt)throws IOException {
+    private OzonShipResult finishMarkedSplit(Shop shop,OzonApiClient api,OzonUnitShipRepository.Receipt receipt,boolean deferOptional)throws IOException {
         var source=receipt.source();int expected=OzonPackageBuilder.unitCount(source);var numbers=new LinkedHashSet<>(receipt.children());
         if(numbers.size()!=expected) {
             var raw=api.getPosting(source.postingNumber(),true,true);var parent=OzonJson.requirePostingDetail(raw,source.postingNumber()).withTrackingOwner(api.syncOwnerFingerprint(shop.getId()));
@@ -198,7 +209,7 @@ final class OzonUnitShipService {
         // silently use the seller's new selection for an existing transaction.
         IOException firstFailure=null;
         for(var child:children.values())if("awaiting_packaging".equals(child.status()))try{
-            shipper.ship(shop,child.postingNumber(),true,receipt.sources());
+            shipper.ship(shop,child.postingNumber(),true,receipt.sources(),deferOptional);
         }catch(IOException failure){
             if(Thread.currentThread().isInterrupted()||failure instanceof OzonApiException apiError
                     &&Set.of(401,403,429).contains(apiError.statusCode()))throw failure;
@@ -361,7 +372,7 @@ final class OzonUnitShipService {
         if(value.isJsonArray())for(var code:value.getAsJsonArray())if(hasCode(code))return true;
         if(value.isJsonObject())throw new IllegalStateException("OZON_SPLIT_MARK_DATA_INVALID");return false;
     }
-    private static boolean validMarkIds(JsonElement value) {
+    static boolean validMarkIds(JsonElement value) {
         if(value==null||!value.isJsonArray())return false;
         for(var item:value.getAsJsonArray()) {
             if(item==null||!item.isJsonPrimitive()||item.getAsJsonPrimitive().isBoolean())return false;

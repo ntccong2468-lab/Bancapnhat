@@ -130,6 +130,10 @@ public final class OzonJson {
                 &&upper!=null&&upper.isJsonPrimitive()&&upper.getAsJsonPrimitive().isString();
     }
 
+    static boolean hasMandatoryMarkFacts(JsonObject detail){
+        return OzonUnitShipService.validMarkIds(object(detail,"requirements").get("products_requiring_mandatory_mark"));
+    }
+
     public static OzonPostingDto requirePostingDetail(JsonObject response,String expected)throws java.io.IOException {
         var nested=object(response,"result");var raw=nested.isEmpty()?response:nested;
         if(raw==null)throw new java.io.IOException("FBS_INVALID_RESPONSE");

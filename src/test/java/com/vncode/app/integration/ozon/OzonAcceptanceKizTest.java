@@ -21,6 +21,7 @@ class OzonAcceptanceKizTest {
     final Set<String> shipped=ConcurrentHashMap.newKeySet(),accepted=ConcurrentHashMap.newKeySet();
     final List<String> trace=new CopyOnWriteArrayList<>();
     boolean rejectFirstImportedMark,rejectFirstImportedValidation,holdReplacementValidation,foreignValidationMark,invalidGtd,statusMetadata,rejectSecondCandidateValidation;
+    boolean hideOptionalAfterSet,omitShipFlagAfterReceipt;
     String firstImportedMark,secondImportedMark;
     volatile CountDownLatch concurrentChildReads;
     final java.util.concurrent.atomic.AtomicBoolean childReadsOverlapped=new java.util.concurrent.atomic.AtomicBoolean();
@@ -50,7 +51,7 @@ class OzonAcceptanceKizTest {
     }
     @AfterEach void close()throws Exception{server.shutdown();System.clearProperty("vncode.appdata.dir");}
     @Test void exactPassedKizIsSubmittedBeforeOzonAssembly()throws Exception {
-        assertEquals("awaiting_deliver",service().shipPerUnit(shop,"PARENT",true).status());
+        assertEquals("awaiting_deliver",service().acceptPerUnit(shop,"PARENT",true,null).status());
         assertTrue(trace.indexOf("/v6/fbs/posting/product/exemplar/set")<trace.indexOf("/v4/posting/fbs/ship"));
         assertTrue(trace.indexOf("/v5/fbs/posting/product/exemplar/status")<trace.indexOf("/v4/posting/fbs/ship"));
         assertEquals(1,sent.size());assertEquals(1,shipped.size());
@@ -366,6 +367,47 @@ class OzonAcceptanceKizTest {
         optional=true;assertEquals("awaiting_deliver",service().shipPerUnit(shop,"PARENT",true).status());
         assertEquals(1,sent.size());assertTrue(trace.indexOf("/v6/fbs/posting/product/exemplar/set")<trace.indexOf("/v4/posting/fbs/ship"));
     }
+    @Test void dashboardAcceptsOptionalOrderThenAssignsKizWithoutShippingAgain()throws Exception {
+        optional=true;optionalNoMarks=true;omitShipFlagAfterReceipt=true;importedCategoryStock(1);
+        var sources=new com.vncode.app.features.kiz.KizSourceSelection(true,false);
+        var service=service();
+        assertEquals("awaiting_deliver",service.acceptPerUnit(shop,"PARENT",true,sources).status());
+        assertTrue(sent.isEmpty());
+        assertNull(new OzonExemplarJobRepository().find(1,"PARENT"));
+
+        service.assignKizAfterAcceptance(shop,"PARENT",true,sources);
+        assertEquals(OzonExemplarJobStage.ACCEPTED,new OzonExemplarJobRepository().find(1,"PARENT").stage());
+        assertEquals(Set.of("PARENT"),accepted);
+        hideOptionalAfterSet=true;
+        service().assignKizAfterAcceptance(shop,"PARENT",true,sources);
+        assertEquals("NOT_REQUIRED",exemplarService().openConfirmedPrintBatch(shop,sources)
+                .prepareConfirmedForPrint("PARENT").stage());
+        assertEquals(1,trace.stream().filter("/v4/posting/fbs/ship"::equals).count());
+        assertEquals(1,trace.stream().filter("/v6/fbs/posting/product/exemplar/set"::equals).count());
+        assertTrue(trace.indexOf("/v4/posting/fbs/ship")<trace.indexOf("/v6/fbs/posting/product/exemplar/set"));
+    }
+
+    @Test void postAcceptanceActionDoesNotAssignKizBeforeReceipt()throws Exception {
+        optional=true;
+        var sources=new com.vncode.app.features.kiz.KizSourceSelection(false,true);
+        var failure=assertThrows(java.io.IOException.class,()->service().assignKizAfterAcceptance(shop,"PARENT",true,sources));
+        assertEquals("OZON_ACCEPT_KIZ_POSTING_NOT_READY",failure.getMessage());
+        assertEquals(List.of("/v3/posting/fbs/get"),trace);
+    }
+
+    @Test void pendingPostAcceptanceKizIsReconciledWithoutResendingWhenOzonHidesEligibility()throws Exception {
+        optional=true;optionalNoMarks=true;omitShipFlagAfterReceipt=true;importedCategoryStock(1);
+        var sources=com.vncode.app.features.kiz.KizSourceSelection.SELLER_ONLY;
+        service().acceptPerUnit(shop,"PARENT",true,sources);
+        pending=true;
+        var failure=assertThrows(java.io.IOException.class,()->service().assignKizAfterAcceptance(shop,"PARENT",true,sources));
+        assertEquals("OZON_ACCEPT_KIZ_PENDING",failure.getMessage());
+        pending=false;hideOptionalAfterSet=true;
+        service().assignKizAfterAcceptance(shop,"PARENT",true,sources);
+        assertEquals(OzonExemplarJobStage.ACCEPTED,new OzonExemplarJobRepository().find(1,"PARENT").stage());
+        assertEquals(1,trace.stream().filter("/v6/fbs/posting/product/exemplar/set"::equals).count());
+        assertEquals(1,trace.stream().filter("/v4/posting/fbs/ship"::equals).count());
+    }
     @Test void optionalMarkWithoutChosenSourceDoesNotBlockOrAllocateKiz()throws Exception {
         optional=true;optionalNoMarks=true;
         assertEquals("awaiting_deliver",service().shipPerUnit(shop,"PARENT",true,new com.vncode.app.features.kiz.KizSourceSelection(false,false)).status());
@@ -558,7 +600,8 @@ class OzonAcceptanceKizTest {
         if(path.equals("/v6/fbs/posting/product/exemplar/set")){sent.put(number,body);return json("{}");}
         if(path.equals("/v5/fbs/posting/product/exemplar/status")) {
             boolean rejected=this.rejected||firstChildRejected&&number.equals("CHILD-A");
-            var raw=sent.get(number).deepCopy();raw.addProperty("status",pending?"validation_in_process":"ship_available");
+            var raw=sent.get(number).deepCopy();
+            raw.addProperty("status",pending?"validation_in_process":omitShipFlagAfterReceipt&&shipped.contains(number)?"awaiting_deliver":"ship_available");
             if(statusMetadata)for(var p:raw.getAsJsonArray("products"))for(var e:p.getAsJsonObject().getAsJsonArray("exemplars")){
                 var exemplar=e.getAsJsonObject();exemplar.addProperty("gtd","GTD-ORIGINAL");exemplar.addProperty("rnpt","RNPT-ORIGINAL");
                 if(exemplar.getAsJsonArray("marks").size()==1){var sibling=new JsonObject();sibling.addProperty("mark_type","other_mark");sibling.addProperty("mark","SIBLING-ORIGINAL");exemplar.getAsJsonArray("marks").add(sibling);}
@@ -576,7 +619,8 @@ class OzonAcceptanceKizTest {
     private String posting(String number) {
         String status=shipped.contains(number)?"awaiting_deliver":"awaiting_packaging";
         int product=number.equals("UNMAPPED")?202:101;
-        return "{\"result\":{\"posting_number\":\""+number+"\",\"order_id\":\""+(foreign&&number.equals("CHILD-B")?"FOREIGN":"ORDER")+"\",\"delivery_method\":{\"warehouse_id\":\"WH\"},\"status\":\""+status+"\",\"products\":[{\"sku\":"+product+",\"offer_id\":\"fixture\",\"name\":\"Fixture\",\"quantity\":"+(multi&&number.equals("PARENT")?2:1)+"}],"+(requirementsMissing?"":optional?"\"requirements\":{\"products_requiring_mandatory_mark\":[]},\"optional\":{\"products_with_possible_mandatory_mark\":["+product+"]},":"\"requirements\":{\"products_requiring_mandatory_mark\":[\""+product+"\"]},")+"\"available_actions\":"+(accepted.contains(number)||optionalNoMarks?"[\"ship\"]":"[]")+",\"ship_available\":"+(accepted.contains(number)||optionalNoMarks)+"}}";
+        String possible=hideOptionalAfterSet&&sent.containsKey(number)?"":Integer.toString(product);
+        return "{\"result\":{\"posting_number\":\""+number+"\",\"order_id\":\""+(foreign&&number.equals("CHILD-B")?"FOREIGN":"ORDER")+"\",\"delivery_method\":{\"warehouse_id\":\"WH\"},\"status\":\""+status+"\",\"products\":[{\"sku\":"+product+",\"offer_id\":\"fixture\",\"name\":\"Fixture\",\"quantity\":"+(multi&&number.equals("PARENT")?2:1)+"}],"+(requirementsMissing?"":optional?"\"requirements\":{\"products_requiring_mandatory_mark\":[]},\"optional\":{\"products_with_possible_mandatory_mark\":["+possible+"]},":"\"requirements\":{\"products_requiring_mandatory_mark\":[\""+product+"\"]},")+"\"available_actions\":"+(accepted.contains(number)||optionalNoMarks?"[\"ship\"]":"[]")+",\"ship_available\":"+(accepted.contains(number)||optionalNoMarks)+"}}";
     }
     private static MockResponse json(String value){return new MockResponse().setHeader("Content-Type","application/json").setBody(value);}
 }

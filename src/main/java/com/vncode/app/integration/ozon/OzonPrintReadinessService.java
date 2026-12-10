@@ -53,7 +53,8 @@ public final class OzonPrintReadinessService {
 
     private OzonPrintReadiness inspect(Shop shop,String safePosting,OzonPostingDto posting,OzonExemplarJob job,
                                       int bindingCount,Map<String,String> skuMappings,Set<String> exemptSkus,
-                                      Map<String,Integer> availableCounts,Map<String,Integer> categoryCoverage,KizSourceSelection sources) {
+                                      Map<String,Integer> availableCounts,Map<String,Integer> categoryCoverage,KizSourceSelection sources,
+                                      boolean mandatoryOnly) {
         if (posting == null) {
             return result(safePosting, false, false, 0, List.of(), List.of(), List.of(), "");
         }
@@ -62,13 +63,16 @@ public final class OzonPrintReadinessService {
         if (!unsupported.isEmpty()) {
             return result(safePosting, false, true, 0, List.of(), List.of(), unsupported, "");
         }
+        if (mandatoryOnly && !OzonRequirementGuard.requiresShippingKiz(posting)) {
+            return result(safePosting, true, true, 0, List.of(), List.of(), List.of(), "");
+        }
 
         if (job != null && job.stage() == OzonExemplarJobStage.ACCEPTED) {
             return result(safePosting, true, true, bindingCount, List.of(), List.of(), List.of(), job.stage().name());
         }
 
-        int expectedQuantity=posting.items().stream().filter(i->posting.requirements().mandatoryMarkProductIds().contains(i.productId())||!exemptSkus.contains(i.sku())).mapToInt(OzonPostingItemDto::quantity).sum();
-        if(job!=null&&job.stage()!=OzonExemplarJobStage.CREATED&&job.stage()!=OzonExemplarJobStage.REJECTED&&bindingCount==expectedQuantity)
+        int expectedQuantity=expectedQuantity(posting,exemptSkus,mandatoryOnly);
+        if(job!=null&&expectedQuantity>0&&job.stage()!=OzonExemplarJobStage.CREATED&&job.stage()!=OzonExemplarJobStage.REJECTED&&bindingCount==expectedQuantity)
             return result(safePosting,true,true,bindingCount,List.of(),List.of(),List.of(),job.stage().name());
         Set<String> mandatory = Set.copyOf(posting.requirements().mandatoryMarkProductIds());
         Set<String> coveredMandatory = new LinkedHashSet<>();
@@ -76,7 +80,7 @@ public final class OzonPrintReadinessService {
         for (OzonPostingItemDto item : posting.items()) {
             boolean mandatoryMark = mandatory.contains(item.productId());
             if (mandatoryMark) coveredMandatory.add(item.productId());
-            if (!mandatoryMark && !item.sku().isBlank() && exemptSkus.contains(item.sku())) continue;
+            if (!mandatoryMark && (mandatoryOnly || !item.sku().isBlank() && exemptSkus.contains(item.sku()))) continue;
             if(sources!=null&&!sources.anySelected()){
                 missingSkus.add("KIZ_SOURCE_REQUIRED: "+(item.sku().isBlank()?item.productId():item.sku()));
                 continue;
@@ -93,7 +97,9 @@ public final class OzonPrintReadinessService {
             return result(safePosting, false, true, 0, List.of(), missingSkus, List.of(), "");
         }
 
-        OzonRequirementGuard.PreparationPlan plan = OzonRequirementGuard.plan(posting, skuMappings, exemptSkus, posting.items().stream().filter(i->categoryCoverage.getOrDefault(OzonCategoryStock.key(safePosting,i.itemIndex()),0)>0).map(OzonPostingItemDto::sku).collect(java.util.stream.Collectors.toSet()));
+        OzonRequirementGuard.PreparationPlan plan = OzonRequirementGuard.plan(posting, skuMappings, exemptSkus,
+                posting.items().stream().filter(i->categoryCoverage.getOrDefault(OzonCategoryStock.key(safePosting,i.itemIndex()),0)>0)
+                        .map(OzonPostingItemDto::sku).collect(java.util.stream.Collectors.toSet()),mandatoryOnly?mandatory:null);
         String stage = job == null ? "" : job.stage().name();
         int requiredKiz = plan.exemplarCount();
         if (requiredKiz == 0) {
@@ -124,6 +130,19 @@ public final class OzonPrintReadinessService {
     }
     public OzonPrintReadiness inspect(Shop shop,String number,KizSourceSelection sources){return inspectAll(shop,List.of(number),sources).postings().getFirst();}
     public OzonBatchPrintReadiness inspectAll(Shop shop,List<String> postingNumbers,KizSourceSelection sources){
+        return inspectAll(shop,postingNumbers,sources,false);
+    }
+
+    public OzonBatchPrintReadiness inspectShippingLabels(Shop shop,List<String> postingNumbers,KizSourceSelection sources){
+        return inspectAll(shop,postingNumbers,sources,true);
+    }
+
+    private static int expectedQuantity(OzonPostingDto posting,Set<String> exemptSkus,boolean mandatoryOnly){
+        return posting.items().stream().filter(i->posting.requirements().mandatoryMarkProductIds().contains(i.productId())
+                ||!mandatoryOnly&&!exemptSkus.contains(i.sku())).mapToInt(OzonPostingItemDto::quantity).sum();
+    }
+
+    private OzonBatchPrintReadiness inspectAll(Shop shop,List<String> postingNumbers,KizSourceSelection sources,boolean mandatoryOnly){
         MarketplaceGuard.requireOzon(shop);
         List<String> safePostings = postingNumbers == null ? List.of() : postingNumbers.stream()
                 .map(value -> OzonApiClient.requireExternalId(value, "posting number"))
@@ -140,18 +159,21 @@ public final class OzonPrintReadinessService {
         var unsecuredPostings=new ArrayList<OzonPostingDto>();
         for(String number:safePostings){var posting=postingSnapshot.get(number);var job=jobSnapshot.get(number);
             if(posting==null)continue;
+            if(mandatoryOnly&&!OzonRequirementGuard.requiresShippingKiz(posting))continue;
             boolean secured=job!=null&&job.stage()!=OzonExemplarJobStage.CREATED&&job.stage()!=OzonExemplarJobStage.REJECTED
-                && bindingCounts.getOrDefault(job.id(),0)==posting.items().stream().filter(i->posting.requirements().mandatoryMarkProductIds().contains(i.productId())||!exemptSkus.contains(i.sku())).mapToInt(OzonPostingItemDto::quantity).sum();
+                && bindingCounts.getOrDefault(job.id(),0)==expectedQuantity(posting,exemptSkus,mandatoryOnly);
             if(!secured)unsecuredPostings.add(posting);
         }
-        var categoryCoverage=sources!=null&&!sources.sellerImported()?Map.<String,Integer>of():OzonCategoryStock.coverage(shop.getId(),unsecuredPostings,exemptSkus);
-        var requestedGtins=postingSnapshot.values().stream().flatMap(p->p.items().stream()).map(i->skuMappings.get(i.sku())).filter(java.util.Objects::nonNull).distinct().toList();
+        var categoryCoverage=sources!=null&&!sources.sellerImported()?Map.<String,Integer>of():OzonCategoryStock.coverage(shop.getId(),unsecuredPostings,exemptSkus,mandatoryOnly);
+        var requestedGtins=postingSnapshot.values().stream().flatMap(p->p.items().stream()
+                .filter(i->!mandatoryOnly||p.requirements().mandatoryMarkProductIds().contains(i.productId())))
+                .map(i->skuMappings.get(i.sku())).filter(java.util.Objects::nonNull).distinct().toList();
         Map<String,Integer> availableCounts=new java.util.HashMap<>(sources==null?inventory.availableCounts(shop.getId(),requestedGtins):sources.purchased()?inventory.purchasedAvailableCounts(shop.getId(),requestedGtins):Map.<String,Integer>of());
         for (String postingNumber : safePostings) {
             OzonExemplarJob job=jobSnapshot.get(postingNumber);
             int bindingCount=job==null?0:bindingCounts.getOrDefault(job.id(),0);
             OzonPrintReadiness readiness = inspect(shop,postingNumber,postingSnapshot.get(postingNumber),job,
-                    bindingCount,skuMappings,exemptSkus,availableCounts,categoryCoverage,sources);
+                    bindingCount,skuMappings,exemptSkus,availableCounts,categoryCoverage,sources,mandatoryOnly);
             results.add(readiness);
             if (!readiness.ready() || readiness.requiredKiz() == 0) continue;
             boolean secured = job != null

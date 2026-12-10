@@ -124,7 +124,7 @@ public final class OzonDashboardController {
     void setQueueReadiness(QueueReadiness readiness){queueReadiness=Objects.requireNonNull(readiness);}
     private final OzonShipService shipService = new OzonShipService();
     @FunctionalInterface interface PostingAcceptor {com.vncode.app.integration.ozon.OzonShipResult accept(Shop owner,String number,KizSourceSelection sources)throws Exception;}
-    private PostingAcceptor postingAcceptor=(owner,number,sources)->shipService.shipPerUnit(owner,number,true,sources);
+    private PostingAcceptor postingAcceptor=(owner,number,sources)->shipService.acceptPerUnit(owner,number,true,sources);
     void setPostingAcceptor(PostingAcceptor acceptor){postingAcceptor=Objects.requireNonNull(acceptor);}
     private OzonAcceptanceRetry.Pause acceptancePause=OzonAcceptanceRetry::pause;
     void setAcceptancePause(OzonAcceptanceRetry.Pause pause){acceptancePause=Objects.requireNonNull(pause);}
@@ -139,7 +139,7 @@ public final class OzonDashboardController {
         void replenish(Shop owner,List<String> numbers,KizSourceSelection sources,java.util.function.Consumer<String> progress,java.util.function.BooleanSupplier cancelled)throws Exception;
     }
     private AcceptanceStockPurchase acceptanceStockPurchase=(owner,numbers,sources,progress,cancelled)->
-            new com.vncode.app.integration.ozon.OzonAcceptanceStockReplenishment().run(owner,numbers,sources,
+            new com.vncode.app.integration.ozon.OzonAcceptanceStockReplenishment().runMandatory(owner,numbers,sources,
                     proposal->com.vncode.app.ui.kiz.KizPrintPurchaseDialog.confirm(owner,proposal,cancelled),progress,cancelled);
     void setAcceptanceStockPurchase(AcceptanceStockPurchase purchase){acceptanceStockPurchase=Objects.requireNonNull(purchase);}
     @FunctionalInterface interface PurchaseResumer {void resume(ZnackRepository repository,long pipelineId)throws Exception;}
@@ -850,7 +850,7 @@ public final class OzonDashboardController {
         catch(IllegalStateException loading){statusLabel.setText(com.vncode.app.features.kiz.KizErrorMessages.message("KIZ_SOURCE_LOADING"));return null;}
     }
 
-    /** Read only reviewed cross-market links for the selected orders; never buy or write to a marketplace here. */
+    /** Read reviewed cross-market links for products that Ozon requires to be marked. */
     Map<String,String> refreshMissingCrossMappings(Shop owner,List<String> numbers,KizSourceSelection sources,
                                                    java.util.function.BooleanSupplier cancelled)throws IOException {
         return refreshMissingCrossMappings(owner,numbers,sources,cancelled,message->{});
@@ -863,7 +863,8 @@ public final class OzonDashboardController {
             if(cancelled.getAsBoolean()||Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException("KIZ_CROSS_REFRESH_CANCELLED");
             com.vncode.app.integration.listing.ListingIdentity.require(owner);
             var subset=numbers.subList(start,Math.min(start+10_000,numbers.size()));
-            postings.findMany(owner.getId(),subset).values().stream().flatMap(posting->posting.items().stream())
+            postings.findMany(owner.getId(),subset).values().stream().flatMap(posting->posting.items().stream()
+                    .filter(item->posting.requirements().mandatoryMarkProductIds().contains(item.productId())))
                     .map(OzonPostingItemDto::sku).filter(sku->sku!=null&&!sku.isBlank()).forEach(skus::add);
         }
         var ordered=List.copyOf(skus);var issues=new java.util.LinkedHashMap<String,String>();int[] previous={0,0};
@@ -885,7 +886,7 @@ public final class OzonDashboardController {
 
     private void checkBatchReadinessAndExport(Shop selected,List<String> postingNumbers,KizSourceSelection sources){
         var preflight=new java.util.concurrent.atomic.AtomicLong(-1);var crossIssues=new java.util.concurrent.atomic.AtomicReference<Map<String,String>>(Map.of());
-        long token=++requestToken;Task<OzonBatchPrintReadiness> task=new Task<>(){@Override protected OzonBatchPrintReadiness call()throws Exception{long started=System.nanoTime();try{if(sources!=null&&sources.purchased())updateMessage(tr("ozon.fbs.checking_gtin_mapping"));crossIssues.set(refreshMissingCrossMappings(selected,postingNumbers,sources,this::isCancelled,this::updateMessage));return printReadinessService.inspectAll(selected,postingNumbers,sources);}finally{preflight.set(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));}}};
+        long token=++requestToken;Task<OzonBatchPrintReadiness> task=new Task<>(){@Override protected OzonBatchPrintReadiness call()throws Exception{long started=System.nanoTime();try{if(sources!=null&&sources.purchased())updateMessage(tr("ozon.fbs.checking_gtin_mapping"));crossIssues.set(refreshMissingCrossMappings(selected,postingNumbers,sources,this::isCancelled,this::updateMessage));return printReadinessService.inspectShippingLabels(selected,postingNumbers,sources);}finally{preflight.set(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started));}}};
         task.messageProperty().addListener((ignored,oldValue,message)->{if(!disposed&&token==requestToken&&isCurrent(selected)&&message!=null&&!message.isBlank())statusLabel.setText(message);});
         setBusy(true);task.setOnSucceeded(e->{if(token!=requestToken||!isCurrent(selected))return;setBusy(false);var readiness=task.getValue();
             var printable=printableForBatch(readiness,sources);var blocked=preflightFailures(readiness,printable,crossIssues.get());
@@ -908,7 +909,7 @@ public final class OzonDashboardController {
                 try { syncWorkflow.refreshPosting(selected, posting.postingNumber());
                     if(sources!=null&&sources.purchased())updateMessage(tr("ozon.fbs.checking_gtin_mapping"));
                     crossIssues.set(refreshMissingCrossMappings(selected,List.of(posting.postingNumber()),sources,this::isCancelled,this::updateMessage));
-                    return printReadinessService.inspect(selected, posting.postingNumber(),sources);
+                    return printReadinessService.inspectShippingLabels(selected,List.of(posting.postingNumber()),sources).postings().getFirst();
                 } finally { preflight.set(java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started)); }
             }
         };
@@ -998,7 +999,7 @@ public final class OzonDashboardController {
                         proposal->com.vncode.app.ui.kiz.KizPrintPurchaseDialog.confirm(selected,proposal,this::isCancelled),this::updateMessage,this::isCancelled);
                     var result=session.run(()->{
                         long stockStarted=com.vncode.app.integration.ozon.OzonPrintTiming.tick();
-                        try { if(!printNumbers.isEmpty())new com.vncode.app.integration.ozon.OzonStockReplenishment().forPrint(selected,printNumbers,sources); }
+                        try { if(!printNumbers.isEmpty())new com.vncode.app.integration.ozon.OzonStockReplenishment().forShippingLabels(selected,printNumbers,sources); }
                         finally { com.vncode.app.integration.ozon.OzonPrintTiming.add(com.vncode.app.integration.ozon.OzonPrintTiming.Stage.STOCK,stockStarted); }
                         updateMessage(tr("ozon.fbs.preparing_label_batch"));
                         return work.run(count->{updateProgress(count,reportNumbers.size());long now=System.nanoTime();if(count==reportNumbers.size()||now-published[0]>250_000_000L){published[0]=now;updateMessage(MessageFormat.format(tr("ozon.fbs.pdf_progress"),count,reportNumbers.size()));}});});
@@ -1193,12 +1194,20 @@ public final class OzonDashboardController {
             table.setAccessibleHelp(tr("ui.detail.open"));
             table.setOnKeyPressed(event->{if(event.getCode()==javafx.scene.input.KeyCode.ENTER&&event.getTarget()==table){var posting=table.getSelectionModel().getSelectedItem();if(posting!=null){showOrderDetails(posting);event.consume();}}});
             table.setRowFactory(ignored -> new TableRow<>() {
+                private final javafx.scene.control.MenuItem assignKiz = new javafx.scene.control.MenuItem();
+                private final javafx.scene.control.ContextMenu actions = new javafx.scene.control.ContextMenu(assignKiz);
                 { setOnMouseClicked(event->{if(event.getClickCount()==2&&getItem()!=null)showOrderDetails(getItem());}); }
+                {
+                    assignKiz.disableProperty().bind(operationBusy);
+                    assignKiz.setOnAction(event->assignKizToReceivedPosting(getItem()));
+                    actions.setOnShowing(event->assignKiz.setText(tr("ozon.fbs.assign_kiz.action")));
+                }
                 @Override protected void updateItem(OzonPostingDto posting, boolean empty) {
                     super.updateItem(posting, empty);
                     double height = empty || posting == null ? Region.USE_COMPUTED_SIZE : orderRowHeight(posting);
                     setMinHeight(height);
                     setPrefHeight(height);
+                    setContextMenu(!empty&&posting!=null&&"awaiting_deliver".equals(posting.status())?actions:null);
                 }
             });
             table.getColumns().forEach(column -> {
@@ -1206,6 +1215,41 @@ public final class OzonDashboardController {
                 column.setReorderable(false);
             });
         }
+    }
+
+    private void assignKizToReceivedPosting(OzonPostingDto posting) {
+        Shop owner=shop;
+        if(disposed||busy||owner==null||posting==null||!"awaiting_deliver".equals(posting.status()))return;
+        KizSourceSelection sources=selectedKizSources();if(sources==null)return;
+        var dialog=new Alert(Alert.AlertType.CONFIRMATION);
+        AlertService.applyTheme(dialog);
+        dialog.setTitle(tr("ozon.fbs.assign_kiz.action"));
+        dialog.setHeaderText(posting.postingNumber());
+        dialog.setContentText(tr("ozon.fbs.assign_kiz.confirm"));
+        if(packingOrdersTable.getScene()!=null)dialog.initOwner(packingOrdersTable.getScene().getWindow());
+        if(dialog.showAndWait().orElse(javafx.scene.control.ButtonType.CANCEL)!=javafx.scene.control.ButtonType.OK
+                ||disposed||busy||!sameShopContext(owner,shop))return;
+        var lease=com.vncode.app.shared.ShopBatchRegistry.claim(owner,"ozon-assign-kiz").orElse(null);
+        if(lease==null){statusLabel.setText(tr("runtime.queue_full"));return;}
+        long token=++requestToken;
+        Task<Void> task=new Task<>(){
+            @Override protected Void call()throws Exception{
+                shipService.assignKizAfterAcceptance(owner,posting.postingNumber(),true,sources);
+                return null;
+            }
+        };
+        setBusy(true,true);
+        statusLabel.setText(tr("ozon.fbs.assign_kiz.working"));
+        Runnable release=()->{lease.close();if(!com.vncode.app.shared.ShopBatchRegistry.hasShop(owner.getId()))onBusy.accept(owner.getId(),false);};
+        task.setOnSucceeded(event->{release.run();if(!disposed&&token==requestToken&&sameShopContext(owner,shop)){
+            setBusy(false);statusLabel.setText(tr("ozon.fbs.assign_kiz.done"));loadLocal();
+        }});
+        java.util.function.Consumer<Throwable> failed=error->{release.run();if(!disposed&&token==requestToken&&sameShopContext(owner,shop)){
+            setBusy(false);statusLabel.setText(shippingFailure(error));loadLocal();
+        }};
+        task.setOnFailed(event->failed.accept(task.getException()));
+        task.setOnCancelled(event->failed.accept(new java.util.concurrent.CancellationException()));
+        AppTaskExecutor.execute(task,failed);
     }
 
     /** The same search and footer nodes follow the visible tab; query state and callbacks stay shared. */

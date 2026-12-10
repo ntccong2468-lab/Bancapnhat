@@ -155,14 +155,15 @@ class OzonPrintedQueueUiTest {
         System.setProperty("vncode.appdata.dir",directory.toString());Database.initDatabase();
         try(var c=Database.getConnection();var s=c.createStatement()){s.execute("INSERT INTO shops(id,name,marketplace,client_id,api_key) VALUES(1,'Fixture','OZON','client','fixture')");}
         var owner=new Shop(1,"Fixture",Marketplace.OZON,"client","fixture");var repo=new OzonPostingRepository();
-        repo.upsertPage(1,List.of(postingSku("ONE","1001"),postingSku("TWO","1001"),postingSku("THREE","1002"),postingSku("OTHER","9999")));
+        repo.upsertPage(1,List.of(postingSku("ONE","1001"),postingSku("TWO","1001"),postingSku("THREE","1002"),
+                postingSku("OTHER","9999"),posting("PLAIN","awaiting_deliver")));
         var controller=new OzonDashboardController();var received=new ArrayList<List<String>>();
         controller.setCrossMappingRefresher((shop,skus,cancelled,progress)->{assertFalse(Platform.isFxApplicationThread());received.add(List.copyOf(skus));progress.accept(new com.vncode.app.features.kiz.KizCrossMarketplaceProof.RefreshResult(2,1,Map.of("1002","NETWORK_TIMEOUT")));return Map.of("1002","NETWORK_TIMEOUT","9999","SHOULD_NOT_LEAK");});
         try{
             controller.refreshMissingCrossMappings(owner,List.of("ONE","TWO","THREE"),com.vncode.app.features.kiz.KizSourceSelection.SELLER_ONLY,()->false);
             assertTrue(received.isEmpty(),"Seller-uploaded stock does not initiate a cross-market check");
             var progress=new ArrayList<String>();
-            var issues=controller.refreshMissingCrossMappings(owner,List.of("ONE","TWO","THREE"),new com.vncode.app.features.kiz.KizSourceSelection(false,true),()->false,progress::add);
+            var issues=controller.refreshMissingCrossMappings(owner,List.of("ONE","TWO","THREE","PLAIN"),new com.vncode.app.features.kiz.KizSourceSelection(false,true),()->false,progress::add);
             assertEquals(1,received.size());assertEquals(Set.of("1001","1002"),Set.copyOf(received.getFirst()));
             assertEquals(Map.of("1002","NETWORK_TIMEOUT"),issues,"Only issues for selected SKUs are retained");
             assertEquals(1,progress.size());assertFalse(progress.getFirst().isBlank());
@@ -188,5 +189,5 @@ class OzonPrintedQueueUiTest {
     }
     static void await(Callable<Boolean> ready)throws Exception{long until=System.nanoTime()+TimeUnit.SECONDS.toNanos(10);while(System.nanoTime()<until){if(ready.call())return;Thread.sleep(20);}fail("Ozon queue did not refresh");}
     static OzonPostingDto posting(String number,String status){return new OzonPostingDto(number,number,number,status,"","","","","","",new OzonRequirements(List.of(),List.of(),List.of()),List.of(),false,List.of(new OzonPostingItemDto(0,"1","SKU","article","Fixture",1,"RUB","1")));}
-    static OzonPostingDto postingSku(String number,String sku){return new OzonPostingDto(number,number,number,"awaiting_deliver","","","","","","",new OzonRequirements(List.of(),List.of(),List.of()),List.of(),false,List.of(new OzonPostingItemDto(0,"1",sku,"article","Fixture",1,"RUB","1")));}
+    static OzonPostingDto postingSku(String number,String sku){return new OzonPostingDto(number,number,number,"awaiting_deliver","","","","","","",new OzonRequirements(List.of("1"),List.of(),List.of()),List.of(),false,List.of(new OzonPostingItemDto(0,"1",sku,"article","Fixture",1,"RUB","1")));}
 }

@@ -65,6 +65,18 @@ class OzonPrintReadinessServiceTest {
         assertEquals(List.of("SKU-1"), result.missingSkus());
     }
 
+    @Test void shippingLabelsAllowOptionalKizWithoutMappingOrStockSource() {
+        var posting=unmarkedPosting();
+        new OzonPostingRepository().upsertDetail(1,new OzonPostingDto(posting.postingNumber(),posting.orderId(),
+                posting.orderNumber(),posting.status(),"","","","","","",
+                new OzonRequirements(List.of(),List.of("101"),List.of()),List.of(),false,posting.items()));
+        var sources=new com.vncode.app.features.kiz.KizSourceSelection(false,false);
+        var result=new OzonPrintReadinessService().inspectShippingLabels(shop,List.of("POST-1"),sources);
+        assertEquals(List.of("POST-1"),result.readyPostingNumbers());
+        assertEquals(0,result.postings().getFirst().requiredKiz());
+        assertTrue(result.postings().getFirst().missingSkus().isEmpty());
+    }
+
     @Test
     void explicitNoKizPolicyAllowsPrintingWithoutMappingUnlessOzonMarksItMandatory() {
         new OzonPostingRepository().upsertDetail(1, unmarkedPosting());
