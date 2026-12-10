@@ -2,6 +2,11 @@
 
 Cập nhật **10.12.2026 UTC**. Đối chiếu Git/Latest trước thao tác tiếp theo. [Chỉ mục](README.md) · [Lịch sử checkpoint giữ nguyên](CURRENT-history-through-2026-11-09.md).
 
+## 10.12.2026 — phát hành Java 1.6.15
+
+- Ứng viên `7ee54618331879db738e32cc168c173814ce9a1a` kế thừa bản sửa Ozon `4054ca8e`. [Ghi chú 1.6.15](../releases/VN-code-1.6.15.md).
+- [Lượt build Windows](https://github.com/ntccong2468-lab/Bancapnhat/actions/runs/48602906867) kiểm đúng commit và bộ cài nền 1.6.14. Publisher trên nhánh `release/vn-code-1.6.15-publication` chỉ công bố sau khi xác minh lượt build, cài mới, nâng cấp và checksum. Tại thời điểm viết mục này, GitHub Latest là 1.6.14.
+
 ## 10.12.2026 — Ozon FBS trên Java 1.6.14
 
 - Nhánh `fix/ozon-post-accept-kiz-labels` xuất phát từ tag `v1.6.14` (`33d178f4`). Chuyển việc gán KIZ tùy chọn sang thao tác trên đơn chờ giao. Gán bằng kho đã chọn và đọc trạng thái đúng mã, sản phẩm và exemplar trước khi xác nhận thành công.

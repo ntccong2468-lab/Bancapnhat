@@ -1,5 +1,9 @@
 # Bộ nhớ dự án VNCode
 
+## 10.12.2026 UTC — chuẩn bị phát hành Java 1.6.15
+
+Nguồn `7ee54618331879db738e32cc168c173814ce9a1a` bao gồm bản sửa nhận đơn, gán KIZ và nhãn PDF Ozon. Publisher chờ xác minh Windows và nâng cấp từ Latest 1.6.14. [Ghi chú bản phát hành](releases/VN-code-1.6.15.md) · [Lượt kiểm chứng Windows](https://github.com/ntccong2468-lab/Bancapnhat/actions/runs/48602906867).
+
 ## 10.12.2026 UTC — gán KIZ sau khi nhận đơn và xuất PDF Ozon FBS
 
 Sửa trên Java `v1.6.14` (`33d178f4`). Tách KIZ tùy chọn khỏi nhận đơn, thêm thao tác gán cho đơn chờ giao và phân loại nhãn theo yêu cầu bắt buộc của Ozon. Lô chứa đơn chưa đủ KIZ vẫn xuất được các đơn đủ điều kiện. [Bàn giao và kiểm thử](validation/2026-12-10-ozon-post-accept-kiz-labels.md).
