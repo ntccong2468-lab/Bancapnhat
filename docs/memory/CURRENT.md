@@ -1,6 +1,11 @@
 # Điểm tiếp tục cho AI — VN Code
 
-Cập nhật **10.12.2026 UTC**. Đối chiếu Git/Latest trước thao tác tiếp theo. [Chỉ mục](README.md) · [Lịch sử checkpoint giữ nguyên](CURRENT-history-through-2026-11-09.md).
+Cập nhật **13.12.2026 UTC**. Đối chiếu Git/Latest trước thao tác tiếp theo. [Chỉ mục](README.md) · [Lịch sử checkpoint giữ nguyên](CURRENT-history-through-2026-11-09.md).
+
+## 13.12.2026 — Java 1.6.15 đã công bố
+
+- GitHub Latest là `v1.6.15`, release `477226865`, tag trỏ tới `7ee54618331879db738e32cc168c173814ce9a1a`. Lượt công bố thứ hai dùng bản nháp và gói build đã xác minh.
+- Windows kiểm 5.365 ca, 0 thất bại, 0 lỗi và 2 ca bỏ qua. Cài mới, khởi động, nâng cấp từ 1.6.14 và đối chiếu checksum công khai đều đạt. [Biên nhận](../validation/2026-12-13-vncode-1615-publication.md).
 
 ## 10.12.2026 — phát hành Java 1.6.15
 

@@ -1,5 +1,9 @@
 # Bộ nhớ dự án VNCode
 
+## 13.12.2026 UTC — Java 1.6.15 lên GitHub Latest
+
+Lượt công bố thứ hai đã tải tệp vào bản nháp hiện có, công bố `v1.6.15` và đối chiếu các tệp công khai. Bộ cài dùng nguồn `7ee54618331879db738e32cc168c173814ce9a1a` và các kiểm thử Windows đã đạt từ lượt build gốc. [Biên nhận](validation/2026-12-13-vncode-1615-publication.md).
+
 ## 10.12.2026 UTC — chuẩn bị phát hành Java 1.6.15
 
 Nguồn `7ee54618331879db738e32cc168c173814ce9a1a` bao gồm bản sửa nhận đơn, gán KIZ và nhãn PDF Ozon. Publisher chờ xác minh Windows và nâng cấp từ Latest 1.6.14. [Ghi chú bản phát hành](releases/VN-code-1.6.15.md) · [Lượt kiểm chứng Windows](https://github.com/ntccong2468-lab/Bancapnhat/actions/runs/48602906867).
